@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.2] - 2026-12-01
+
+Patch release: the daemon no longer watches a whole OpenClaw workspace, and `watchdog` is held below 7.1, where one inotify queue overflow on a large watched tree never ends (ADR 0059).
+
+### Fixed
+- The daemon could burn more than a CPU core indefinitely on a large OpenClaw workspace (ADR 0059). The OpenClaw adapter put a recursive file watch on each whole workspace root, one kernel watch per directory, although it reads only the layout's memory, skills and session directories and a few top-level files. With `watchdog` 7.1.0 or later, one inotify queue overflow on a tree with more directories than `fs.inotify.max_queued_events` (16,384 by default) started a watch rebuild that overflowed the queue again, forever: `Inotify queue overflowed` in the daemon log every few seconds, and file events lost while it ran. Three changes: the adapter now watches only the directories it ingests from (a configured directory created after startup is picked up on the next poll tick, 30 seconds by default, with the files already in it); every adapter asks for file created, modified and moved events only, so `open()` and `close()` under a watched tree no longer queue events; and the dependency is bounded to `watchdog>=4.0.0,<7.1`. Nothing that was ingested stops being ingested. An install that already has watchdog 7.1.x moves to 7.0.x when Memstem is next reinstalled or upgraded.
+
 ## [0.33.1] - 2026-11-27
 
 Patch release: write-time filters no longer hide substantive records, and a short embedding-provider outage no longer fails saves (ADR 0058).

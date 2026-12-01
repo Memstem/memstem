@@ -922,6 +922,258 @@ class TestWorkspaceWatch:
         assert record.ref.endswith("MEMORY.md")
 
 
+class TestWatchScope:
+    """ADR 0059 — watch the directories that are ingested, not the workspace."""
+
+    @staticmethod
+    def _workspace(root: Path, **layout: Any) -> OpenClawWorkspace:
+        return OpenClawWorkspace(path=root, tag="atlas", layout=OpenClawLayout(**layout))
+
+    def test_plan_never_watches_the_workspace_recursively(self, tmp_path: Path) -> None:
+        from memstem.adapters.watching import WatchTarget, collapse_targets
+
+        ws_root = tmp_path / "atlas"
+        ws = self._workspace(
+            ws_root,
+            session_dirs=["agents/main/sessions"],
+            extra_files=["SOUL.md", "docs/RULES.md"],
+        )
+        shared = tmp_path / "shared" / "HARD-RULES.md"
+        adapter = OpenClawAdapter(workspaces=[ws], shared_files=[shared])
+
+        plan = collapse_targets(adapter._watch_targets())
+        assert WatchTarget(ws_root, recursive=True) not in plan
+        assert set(plan) == {
+            WatchTarget(ws_root, recursive=False),
+            WatchTarget(ws_root / "docs", recursive=False),
+            WatchTarget(ws_root / "memory", recursive=True),
+            WatchTarget(ws_root / "skills", recursive=True),
+            WatchTarget(ws_root / "agents/main/sessions", recursive=True),
+            WatchTarget(tmp_path / "shared", recursive=False),
+        }
+
+    def test_plan_for_a_skills_only_workspace(self, tmp_path: Path) -> None:
+        from memstem.adapters.watching import WatchTarget, collapse_targets
+
+        ws_root = tmp_path / "feed"
+        ws = self._workspace(
+            ws_root,
+            memory_md=None,
+            claude_md=None,
+            memory_dirs=["projects"],
+            skills_dirs=["skills"],
+        )
+        plan = collapse_targets(OpenClawAdapter(workspaces=[ws])._watch_targets())
+        assert set(plan) == {
+            WatchTarget(ws_root / "projects", recursive=True),
+            WatchTarget(ws_root / "skills", recursive=True),
+        }
+
+    async def test_unrelated_trees_get_no_watch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("MEMSTEM_WATCH_DEBOUNCE_SECONDS", "0")
+        ws_root = tmp_path / "atlas"
+        (ws_root / "memory").mkdir(parents=True)
+        (ws_root / "projects/app/node_modules/pkg").mkdir(parents=True)
+        adapter = OpenClawAdapter(workspaces=[self._workspace(ws_root)])
+        watcher = adapter.watch([])
+        task = asyncio.create_task(watcher.__anext__())
+        await asyncio.sleep(0.2)
+        try:
+            watched = {(w.path, w.is_recursive) for w in adapter._observer._watches}
+            assert watched == {(str(ws_root), False), (str(ws_root / "memory"), True)}
+            _write(ws_root / "memory/topic.md", "# Topic")
+            record = await asyncio.wait_for(task, timeout=5.0)
+        finally:
+            await watcher.aclose()
+        assert record.title == "Topic"
+
+    async def test_picks_up_a_skill_in_a_new_subdirectory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("MEMSTEM_WATCH_DEBOUNCE_SECONDS", "0")
+        ws_root = tmp_path / "atlas"
+        (ws_root / "skills").mkdir(parents=True)
+        adapter = OpenClawAdapter(workspaces=[self._workspace(ws_root)])
+        watcher = adapter.watch([])
+        task = asyncio.create_task(watcher.__anext__())
+        await asyncio.sleep(0.2)
+        (ws_root / "skills/email").mkdir()
+        await asyncio.sleep(0.3)  # let the recursive watch reach the new directory
+        _write(ws_root / "skills/email/SKILL.md", "# Email Skill")
+        try:
+            record = await asyncio.wait_for(task, timeout=5.0)
+        finally:
+            await watcher.aclose()
+        assert record.ref.endswith("skills/email/SKILL.md")
+        assert record.metadata["type"] == "skill"
+
+    async def test_picks_up_a_file_moved_into_place(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Editors and sync tools write a temporary file and rename it; the
+        # event filter must keep move events.
+        monkeypatch.setenv("MEMSTEM_WATCH_DEBOUNCE_SECONDS", "0")
+        ws_root = tmp_path / "atlas"
+        (ws_root / "memory").mkdir(parents=True)
+        adapter = OpenClawAdapter(workspaces=[self._workspace(ws_root)])
+        watcher = adapter.watch([])
+        task = asyncio.create_task(watcher.__anext__())
+        await asyncio.sleep(0.2)
+        staged = _write(ws_root / "memory/.topic.tmp", "# Renamed\n\nbody")
+        staged.rename(ws_root / "memory/topic.md")
+        try:
+            record = await asyncio.wait_for(task, timeout=5.0)
+        finally:
+            await watcher.aclose()
+        assert record.title == "Renamed"
+
+    async def test_directory_created_after_start_is_watched(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A feed whose skills directory does not exist yet: the file written
+        # together with the directory is read on the next pass, and later
+        # files arrive as ordinary events.
+        monkeypatch.setenv("MEMSTEM_WATCH_DEBOUNCE_SECONDS", "0")
+        ws_root = tmp_path / "feed"
+        ws_root.mkdir()
+        ws = self._workspace(
+            ws_root, memory_md=None, claude_md=None, memory_dirs=[], trajectory_poll_seconds=0.2
+        )
+        adapter = OpenClawAdapter(workspaces=[ws])
+        watcher = adapter.watch([])
+        task = asyncio.create_task(watcher.__anext__())
+        await asyncio.sleep(0.3)
+        _write(ws_root / "skills/first/SKILL.md", "# First Skill")
+        try:
+            first = await asyncio.wait_for(task, timeout=5.0)
+            assert first.ref.endswith("skills/first/SKILL.md")
+            assert (str(ws_root / "skills"), True) in {
+                (w.path, w.is_recursive) for w in adapter._observer._watches
+            }
+            (ws_root / "skills/second").mkdir()
+            await asyncio.sleep(0.3)
+            _write(ws_root / "skills/second/SKILL.md", "# Second Skill")
+            second = await asyncio.wait_for(watcher.__anext__(), timeout=5.0)
+        finally:
+            await watcher.aclose()
+        assert second.ref.endswith("skills/second/SKILL.md")
+
+    def test_plan_follows_links_inside_the_workspace(self, tmp_path: Path) -> None:
+        from memstem.adapters.watching import WatchTarget, collapse_targets
+
+        ws_root = tmp_path / "atlas"
+        (ws_root / "data/memory").mkdir(parents=True)
+        (ws_root / "notes").mkdir()
+        (ws_root / "memory").symlink_to("data/memory")
+        _write(ws_root / "notes/MEMORY.md", "# Core")
+        (ws_root / "MEMORY.md").symlink_to("notes/MEMORY.md")
+        (tmp_path / "elsewhere").mkdir()
+        (ws_root / "skills").symlink_to(tmp_path / "elsewhere")
+
+        plan = collapse_targets(
+            OpenClawAdapter(workspaces=[self._workspace(ws_root)])._watch_targets()
+        )
+        assert set(plan) == {
+            WatchTarget(ws_root, recursive=False),  # MEMORY.md (the link) and CLAUDE.md
+            WatchTarget(ws_root / "notes", recursive=False),  # where MEMORY.md is stored
+            WatchTarget(ws_root / "data/memory", recursive=True),
+            # skills leads outside the workspace: files there are never
+            # accepted by the path classifier, so it gets no watch.
+        }
+
+    async def test_top_level_file_behind_a_link_is_ingested(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A write through a link is reported in the directory that holds
+        # the real file, not in the one that holds the link.
+        monkeypatch.setenv("MEMSTEM_WATCH_DEBOUNCE_SECONDS", "0")
+        ws_root = tmp_path / "atlas"
+        _write(ws_root / "notes/MEMORY.md", "# Core\n\nv1")
+        (ws_root / "MEMORY.md").symlink_to("notes/MEMORY.md")
+        adapter = OpenClawAdapter(workspaces=[self._workspace(ws_root)])
+        watcher = adapter.watch([])
+        task = asyncio.create_task(watcher.__anext__())
+        await asyncio.sleep(0.2)
+        (ws_root / "MEMORY.md").write_text("# Core\n\nv2")
+        try:
+            record = await asyncio.wait_for(task, timeout=5.0)
+        finally:
+            await watcher.aclose()
+        assert "core" in record.tags
+        assert "v2" in record.body
+
+    async def test_file_directly_inside_a_linked_directory_is_ingested(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # watchdog 7.0 does not follow a link given as the watch path, so
+        # the watch has to be put on the real directory.
+        monkeypatch.setenv("MEMSTEM_WATCH_DEBOUNCE_SECONDS", "0")
+        ws_root = tmp_path / "atlas"
+        (ws_root / "data/memory").mkdir(parents=True)
+        (ws_root / "memory").symlink_to("data/memory")
+        adapter = OpenClawAdapter(workspaces=[self._workspace(ws_root)])
+        watcher = adapter.watch([])
+        task = asyncio.create_task(watcher.__anext__())
+        await asyncio.sleep(0.2)
+        _write(ws_root / "memory/topic.md", "# Linked Topic")
+        try:
+            record = await asyncio.wait_for(task, timeout=5.0)
+        finally:
+            await watcher.aclose()
+        assert record.title == "Linked Topic"
+        assert record.ref == str(ws_root / "data/memory/topic.md")
+
+    async def test_directory_replaced_while_running_is_watched_again(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # ``rm -r memory && mkdir memory`` (a restore, a re-clone): the old
+        # watch died with the old directory, and the new directory usually
+        # gets the same inode number.
+        import shutil
+
+        monkeypatch.setenv("MEMSTEM_WATCH_DEBOUNCE_SECONDS", "0")
+        ws_root = tmp_path / "atlas"
+        (ws_root / "memory").mkdir(parents=True)
+        ws = self._workspace(
+            ws_root, memory_md=None, claude_md=None, skills_dirs=[], trajectory_poll_seconds=0.2
+        )
+        adapter = OpenClawAdapter(workspaces=[ws])
+        watcher = adapter.watch([])
+        task = asyncio.create_task(watcher.__anext__())
+        await asyncio.sleep(0.3)
+        shutil.rmtree(ws_root / "memory")
+        (ws_root / "memory").mkdir()
+        await asyncio.sleep(0.6)  # at least one poll tick
+        _write(ws_root / "memory/topic.md", "# After Restore")
+        try:
+            record = await asyncio.wait_for(task, timeout=5.0)
+        finally:
+            await watcher.aclose()
+        assert record.title == "After Restore"
+
+    async def test_shared_file_is_watched_without_its_siblings_subtrees(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("MEMSTEM_WATCH_DEBOUNCE_SECONDS", "0")
+        shared_dir = tmp_path / "shared"
+        (shared_dir / "big/tree").mkdir(parents=True)
+        shared = shared_dir / "HARD-RULES.md"
+        adapter = OpenClawAdapter(shared_files=[shared])
+        watcher = adapter.watch([])
+        task = asyncio.create_task(watcher.__anext__())
+        await asyncio.sleep(0.2)
+        try:
+            watched = {(w.path, w.is_recursive) for w in adapter._observer._watches}
+            assert watched == {(str(shared_dir), False)}
+            _write(shared, "# Hard Rules")
+            record = await asyncio.wait_for(task, timeout=5.0)
+        finally:
+            await watcher.aclose()
+        assert "shared" in record.tags
+
+
 class TestTrajectorySizeCap:
     """Oversized trajectory files are skipped, not parsed (ADR 0035)."""
 

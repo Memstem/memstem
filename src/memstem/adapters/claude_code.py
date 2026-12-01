@@ -51,6 +51,7 @@ from watchdog.observers import Observer
 
 from memstem.adapters.base import Adapter, MemoryRecord
 from memstem.adapters.codex import _markdown_to_record
+from memstem.adapters.watching import WATCH_EVENT_FILTER
 from memstem.core.frontmatter import load_post
 from memstem.core.skipped import SKIPPED
 
@@ -537,15 +538,21 @@ class ClaudeCodeAdapter(Adapter):
 
         for root in paths:
             if root.exists():
-                observer.schedule(handler, str(root), recursive=True)
+                observer.schedule(
+                    handler, str(root), recursive=True, event_filter=WATCH_EVENT_FILTER
+                )
         # Watch the parent dir of each extras file so we can pick up its changes.
         watched_parents: set[Path] = set()
         for extra in self.extra_files:
             if extra.parent.exists() and extra.parent not in watched_parents:
-                observer.schedule(handler, str(extra.parent), recursive=False)
+                observer.schedule(
+                    handler, str(extra.parent), recursive=False, event_filter=WATCH_EVENT_FILTER
+                )
                 watched_parents.add(extra.parent)
         if self.skills_root is not None and self.skills_root.is_dir():
-            observer.schedule(handler, str(self.skills_root), recursive=True)
+            observer.schedule(
+                handler, str(self.skills_root), recursive=True, event_filter=WATCH_EVENT_FILTER
+            )
 
         observer.start()
         self._observer = observer  # registered for watcher_alive() / health
