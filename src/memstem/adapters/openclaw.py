@@ -44,6 +44,13 @@ from memstem.adapters.openclaw_sqlite import (
 )
 from memstem.adapters.plugin_skills import iter_plugin_skills
 from memstem.adapters.trajectory import merge_transcripts
+from memstem.adapters.watching import (
+    WATCH_EVENT_FILTER,
+    WatchSet,
+    WatchTarget,
+    iter_target_files,
+    real_location,
+)
 from memstem.config import OpenClawWorkspace
 from memstem.core.frontmatter import load_post
 from memstem.core.skipped import SKIPPED
@@ -52,6 +59,9 @@ logger = logging.getLogger(__name__)
 
 DAILY_FILENAME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.md$")
 TRAJECTORY_SUFFIX = ".trajectory.jsonl"
+#: What the watch handler accepts; used to queue files that were written
+#: before a late watch was attached.
+_WATCHED_FILE_GLOBS = ("*.md", f"*{TRAJECTORY_SUFFIX}")
 H1_RE = re.compile(r"^#\s+(.+?)\s*$", re.MULTILINE)
 
 
@@ -782,10 +792,16 @@ class OpenClawAdapter(Adapter):
         observer = Observer()
         handler = _EventHandler(loop=loop, queue=queue)
 
-        watch_roots = self._watch_roots(paths)
-        for root in watch_roots:
-            if root.exists():
-                observer.schedule(handler, str(root), recursive=True)
+        watch_set = WatchSet(observer, handler)
+        if self._has_workspace_config:
+            watch_set.sync(self._watch_targets())
+        else:
+            # Legacy mode: the caller named the paths, so watch them as given.
+            for root in paths:
+                if root.exists():
+                    observer.schedule(
+                        handler, str(root), recursive=True, event_filter=WATCH_EVENT_FILTER
+                    )
         observer.start()
         self._observer = observer  # registered for watcher_alive() / health
         try:
@@ -793,8 +809,17 @@ class OpenClawAdapter(Adapter):
                 (ws.layout.trajectory_poll_seconds for ws in self.workspaces), default=30
             )
             deadline = loop.time()
+            first_pass = True
             while True:
                 if loop.time() >= deadline:
+                    if self._has_workspace_config and not first_pass:
+                        # A configured directory that appeared (or was
+                        # replaced) since the last pass gets its watch now;
+                        # files written before the watch existed produced no
+                        # event, so they are queued by hand.
+                        for path in await asyncio.to_thread(self._attach_new_watches, watch_set):
+                            queue.put_nowait(path)
+                    first_pass = False
                     async for record in self._poll_external():
                         yield record
                     deadline = loop.time() + interval
@@ -812,16 +837,69 @@ class OpenClawAdapter(Adapter):
             self._observer = None
             observer.stop()
             observer.join()
+            watch_set.close()
 
-    def _watch_roots(self, fallback_paths: list[Path]) -> list[Path]:
-        if not self._has_workspace_config:
-            return list(fallback_paths)
-        roots: set[Path] = set()
+    def _attach_new_watches(self, watch_set: WatchSet) -> list[Path]:
+        """Bring the watches in step with the plan; return files to read.
+
+        Runs in a worker thread: attaching a recursive watch walks the
+        directory, which must not hold up the event loop the HTTP and MCP
+        servers share.
+        """
+        late: list[Path] = []
+        for target in watch_set.sync(self._watch_targets()):
+            logger.info("openclaw: now watching %s", target.path)
+            late.extend(iter_target_files(target, _WATCHED_FILE_GLOBS))
+        return late
+
+    def _watch_targets(self) -> list[WatchTarget]:
+        """The directories this adapter ingests from, and nothing above them.
+
+        A workspace is usually much larger than what is read from it:
+        source checkouts, ``node_modules``, runtime state. Watching the
+        workspace root recursively puts a kernel watch on every one of
+        those directories (ADR 0059), so the plan is built from the layout
+        instead:
+
+        * the directory holding each top-level file (``MEMORY.md``,
+          ``CLAUDE.md``, ``extra_files``, shared files), not recursive;
+        * each ``memory_dirs`` / ``skills_dirs`` / ``session_dirs`` entry,
+          recursive.
+
+        Directories that do not exist yet stay in the plan; ``WatchSet``
+        attaches them when they appear.
+
+        Symlinks are followed when the plan is built. A write through a
+        link is reported where the file really is, and a recursive watch
+        does not descend into a linked directory, so each entry is watched
+        at its real location inside the workspace. That is also where the
+        old whole-workspace watch saw those events, so record refs do not
+        change. An entry that leads outside the workspace gets no watch:
+        the path classifiers reject such files anyway.
+        """
+        targets: list[WatchTarget] = []
         for ws in self.workspaces:
-            roots.add(ws.path)
+            base = ws.path
+            layout = ws.layout
+            top_level = [layout.memory_md, layout.claude_md, *layout.extra_files]
+            for rel_path in top_level:
+                if rel_path is None:
+                    continue
+                listed_in = real_location(base, (base / rel_path).parent)
+                stored_at = real_location(base, base / rel_path)
+                for directory in (listed_in, stored_at.parent if stored_at else None):
+                    if directory is not None:
+                        targets.append(WatchTarget(path=directory, recursive=False))
+            for rel_dir in (*layout.memory_dirs, *layout.skills_dirs, *layout.session_dirs):
+                directory = real_location(base, base / rel_dir)
+                if directory is not None:
+                    targets.append(WatchTarget(path=directory, recursive=True))
         for shared in self.shared_files:
-            roots.add(shared.parent)
-        return list(roots)
+            targets.append(WatchTarget(path=shared.parent, recursive=False))
+            stored_at = real_location(shared.parent, shared)
+            if stored_at is not None:
+                targets.append(WatchTarget(path=stored_at.parent, recursive=False))
+        return targets
 
     async def _records_for_changed_path(
         self, changed: Path, fallback_paths: list[Path]
