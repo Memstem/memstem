@@ -40,6 +40,7 @@ from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
 from memstem.adapters.base import Adapter, MemoryRecord
+from memstem.adapters.watching import WATCH_EVENT_FILTER
 from memstem.core.frontmatter import load_post
 from memstem.core.skipped import SKIPPED
 
@@ -527,7 +528,9 @@ class CodexAdapter(Adapter):
         roots: list[Path] = []
         for root in (self.sessions_root, self.skills_root, self.memories_root):
             if root is not None and root.exists():
-                observer.schedule(handler, str(root), recursive=True)
+                observer.schedule(
+                    handler, str(root), recursive=True, event_filter=WATCH_EVENT_FILTER
+                )
                 roots.append(root)
 
         if not roots:

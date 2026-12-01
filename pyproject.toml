@@ -23,8 +23,12 @@ dependencies = [
     "mcp>=2.0.0,<3",
     # SQLite vector extension
     "sqlite-vec>=0.1.0",
-    # File watching (cross-platform inotify/fsevents)
-    "watchdog>=4.0.0",
+    # File watching (cross-platform inotify/fsevents). Below 7.1: from 7.1.0
+    # an inotify queue overflow makes watchdog drop and re-add every watch of
+    # a recursive tree, and on a tree with more directories than
+    # fs.inotify.max_queued_events (16,384) that rebuild overflows the queue
+    # again, forever (ADR 0059).
+    "watchdog>=4.0.0,<7.1",
     # YAML frontmatter
     "python-frontmatter>=1.0.0",
     # HTTP client (Ollama, etc.)
