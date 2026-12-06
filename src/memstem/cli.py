@@ -17,6 +17,7 @@ import typer
 import yaml
 
 import memstem
+from memstem.adapters.antigravity import AntigravityAdapter
 from memstem.adapters.base import Adapter, MemoryRecord
 from memstem.adapters.claude_code import ClaudeCodeAdapter, is_subagent_transcript
 from memstem.adapters.codex import CodexAdapter, is_subagent_rollout
@@ -1952,6 +1953,20 @@ def _build_opencode_adapter(cfg: Config) -> OpenCodeAdapter | None:
     )
 
 
+def _build_antigravity_adapter(cfg: Config) -> AntigravityAdapter | None:
+    """Build the Antigravity CLI adapter (ADR 0060); ``None`` unless enabled."""
+    ac = cfg.adapters.antigravity
+    if not ac.enabled:
+        return None
+    return AntigravityAdapter(
+        root=ac.root or Path.home() / ".gemini/antigravity-cli",
+        poll_seconds=ac.poll_seconds,
+        excluded_directories=ac.excluded_directories,
+        include_subagents=ac.include_subagents,
+        max_transcript_bytes=ac.max_transcript_bytes,
+    )
+
+
 def _build_handoff_adapter(cfg: Config) -> HandoffAdapter | None:
     """Build the handoff-note adapter (ADR 0057); ``None`` unless enabled with roots."""
     hc = cfg.adapters.handoff
@@ -1988,6 +2003,7 @@ async def _run_daemon(
     updates_config: Any = None,
     opencode_adapter: OpenCodeAdapter | None = None,
     handoff_adapter: HandoffAdapter | None = None,
+    antigravity_adapter: AntigravityAdapter | None = None,
 ) -> None:
     # Build the boot-echo hash set up front: walk every watched workspace +
     # extra-files location for system-prompt files (CLAUDE.md, MEMORY.md,
@@ -2029,6 +2045,8 @@ async def _run_daemon(
             streams.append((codex_adapter.reconcile([]), "codex"))
         if opencode_adapter is not None:
             streams.append((opencode_adapter.reconcile([]), "opencode"))
+        if antigravity_adapter is not None:
+            streams.append((antigravity_adapter.reconcile([]), "antigravity"))
         if handoff_adapter is not None:
             streams.append((handoff_adapter.reconcile([]), "handoff"))
         return streams
@@ -2064,6 +2082,14 @@ async def _run_daemon(
                 )
             )
         )
+    if antigravity_adapter is not None:
+        tasks.append(
+            asyncio.create_task(
+                _drain_into_pipeline(
+                    pipeline, antigravity_adapter.watch([]), live_ingest, skip_unchanged=True
+                )
+            )
+        )
     if embedder is not None:
         tasks.append(
             asyncio.create_task(
@@ -2091,6 +2117,8 @@ async def _run_daemon(
             adapters.append(opencode_adapter)
         if handoff_adapter is not None:
             adapters.append(handoff_adapter)
+        if antigravity_adapter is not None:
+            adapters.append(antigravity_adapter)
         tasks.append(
             asyncio.create_task(
                 serve_http(
@@ -2134,6 +2162,8 @@ async def _run_daemon(
         adapters_by_source[opencode_adapter.name] = opencode_adapter
     if handoff_adapter is not None:
         adapters_by_source[handoff_adapter.name] = handoff_adapter
+    if antigravity_adapter is not None:
+        adapters_by_source[antigravity_adapter.name] = antigravity_adapter
 
     # Startup catch-up runs last and in the background so it never delays
     # the server/watchers/workers coming up (see make_reconcile_streams above).
@@ -2685,6 +2715,7 @@ def daemon(
                 codex_adapter=codex_adapter,
                 opencode_adapter=_build_opencode_adapter(cfg),
                 handoff_adapter=_build_handoff_adapter(cfg),
+                antigravity_adapter=_build_antigravity_adapter(cfg),
                 embedding_signature=_embedding_signature(cfg),
                 http_config=cfg.http,
                 search_config=cfg.search,
