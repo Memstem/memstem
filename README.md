@@ -17,7 +17,7 @@ Unified memory and skill infrastructure for AI agents. One canonical knowledge s
 
 Memstem is a **standalone memory service** that acts as the single source of truth for memories and skills shared across multiple AI environments. Unlike traditional memory layers that you push to from each AI, Memstem **pulls** from the filesystem of each connected AI — so it's immune to upgrade churn in any of them.
 
-Connect Claude Code, OpenClaw, Codex, and [OpenCode (including Pocket OpenRouter sessions)](clients/opencode/README.md) — adapters for Cursor, Aider, and more are on the [roadmap](./ROADMAP.md). Memstem watches each system's session and memory files, ingests new content within seconds, and exposes one unified search API via MCP. It can also index the [handoff notes](docs/handoff-notes.md) agents leave in project directories, one record per note.
+Connect Claude Code, OpenClaw, Codex, [OpenCode (including Pocket OpenRouter sessions)](clients/opencode/README.md) and [Antigravity CLI](docs/antigravity.md) — adapters for Cursor, Aider, and more are on the [roadmap](./ROADMAP.md). Memstem watches each system's session and memory files, ingests new content within seconds, and exposes one unified search API via MCP. It can also index the [handoff notes](docs/handoff-notes.md) agents leave in project directories, one record per note.
 
 ## Why
 
@@ -360,6 +360,8 @@ marker or drops it:
 | Claude Code | user + assistant text | `[tool_use: <name>]`, `[tool_result]` | tool arguments, command output, file contents, diffs, images |
 | Codex | user + assistant text | `[function_call: <name>]`, `[function_call_output]` | reasoning, developer/permissions boilerplate, environment stubs |
 | OpenClaw | text blocks | — | `tool_use`, `tool_result`, `thinking` blocks (no marker) |
+| OpenCode | user + assistant text, with the model that answered | — | reasoning, tool payloads, synthetic context, compaction summaries |
+| Antigravity | what the person typed (`<USER_REQUEST>`) + visible replies, with the model that answered | — | thinking, tool calls and output, system messages, agy's metadata blocks |
 
 Uploaded or pasted images leave no trace unless the assistant described them in
 its reply. Distillations and project records are derived from these session

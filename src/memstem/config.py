@@ -691,6 +691,20 @@ class OpenCodeAdapterConfig(BaseModel):
     max_session_bytes: int = Field(default=16 * 1024 * 1024, ge=1024)
 
 
+class AntigravityAdapterConfig(BaseModel):
+    """Opt-in Antigravity CLI (``agy``) conversation capture (ADR 0060)."""
+
+    enabled: bool = False
+    root: Path | None = None
+    """Defaults to ~/.gemini/antigravity-cli."""
+    poll_seconds: float = Field(default=60, ge=1)
+    excluded_directories: list[Path] = Field(default_factory=list)
+    """Skip conversations whose workspace is inside one of these (probes, test rigs)."""
+    include_subagents: bool = False
+    """Also capture subagent conversations (those with a parent conversation)."""
+    max_transcript_bytes: int = Field(default=32 * 1024 * 1024, ge=1024)
+
+
 class HandoffRoot(BaseModel):
     """One directory to scan for handoff notes (ADR 0057).
 
@@ -730,6 +744,7 @@ class AdaptersConfig(BaseModel):
     claude_code: ClaudeCodeAdapterConfig = Field(default_factory=ClaudeCodeAdapterConfig)
     codex: CodexAdapterConfig = Field(default_factory=CodexAdapterConfig)
     opencode: OpenCodeAdapterConfig = Field(default_factory=OpenCodeAdapterConfig)
+    antigravity: AntigravityAdapterConfig = Field(default_factory=AntigravityAdapterConfig)
     handoff: HandoffAdapterConfig = Field(default_factory=HandoffAdapterConfig)
 
     reconcile_interval_seconds: int = Field(default=6 * 3600, ge=0)
