@@ -22,6 +22,8 @@ cost lands on the first ``memstem_search`` (or other tool) call instead.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import signal
@@ -50,6 +52,11 @@ from memstem.servers.request_limits import clamp_limit
 logger = logging.getLogger(__name__)
 
 SNIPPET_CHARS = 240
+# MCP sends both structuredContent and a JSON-escaped text rendering. A
+# 2 MiB pretty-printed result leaves room for both copies, escaping, list
+# wrappers and the envelope under Codex's 8 MiB stdio line limit.
+_MAX_RESULT_BYTES = 2 * 1024 * 1024
+_MAX_PAGE_CHARS = 256 * 1024
 
 
 class _ActivityTracker:
@@ -299,15 +306,44 @@ def _snippet(body: str, length: int = SNIPPET_CHARS) -> str:
     return text[:length].rstrip() + "…"
 
 
-def _serialize_memory(memory: Memory) -> dict[str, Any]:
-    return {
+def _check_size(value: object, hint: str) -> None:
+    if len(json.dumps(value, ensure_ascii=False, indent=2).encode()) > _MAX_RESULT_BYTES:
+        raise ToolError(f"MCP result too large. {hint}")
+
+
+def _serialize_memory(memory: Memory, cursor: str | None, max_chars: int) -> dict[str, Any]:
+    """Page by Unicode code point, without retaining a per-client snapshot."""
+    if max_chars < 1:
+        raise ToolError("max_chars must be positive")
+    size = min(max_chars, _MAX_PAGE_CHARS)
+    body = memory.body
+    result: dict[str, Any] = {
         "id": str(memory.id),
         "type": memory.type.value,
         "title": memory.frontmatter.title,
-        "body": memory.body,
         "path": str(memory.path),
         "frontmatter": memory.frontmatter.model_dump(mode="json", exclude_none=True),
     }
+    start = 0
+    if cursor is not None or len(body) > size:
+        # An id can outlive many edits. Don't splice newer text onto an old page.
+        digest = hashlib.sha256(memory.id.bytes)
+        digest.update(body.encode())
+        revision = digest.hexdigest()
+        if cursor is not None:
+            version, _, pos = cursor.partition(":")
+            if version != revision or not pos.isascii() or not pos.isdecimal() or len(pos) > 16:
+                raise ToolError("Invalid cursor or memory changed. Restart without a cursor.")
+            start = int(pos)
+            if not 0 < start < len(body):
+                raise ToolError("Cursor outside memory body. Restart without a cursor.")
+        end = start + size
+        result["total_chars"] = len(body)
+        result["next_cursor"] = f"{revision}:{end}" if end < len(body) else None
+
+    result["body"] = body[start : start + size]
+    _check_size(result, "Try a smaller max_chars or reduce oversized metadata.")
+    return result
 
 
 def _serialize_result(result: Result, *, embedder_degraded: bool = False) -> dict[str, Any]:
@@ -462,15 +498,23 @@ def build_server(
                 shadow_client=None if read_only else "mcp",
                 log_max_rows=hc.query_log_max_rows,
             )
-            return [
+            hits = [
                 _serialize_result(r, embedder_degraded=outcome.degraded) for r in outcome.results
             ]
+            _check_size(hits, "Try a smaller search limit.")
+            return hits
 
         return await asyncio.to_thread(_run)
 
     @mcp.tool()
-    async def memstem_get(id_or_path: str) -> dict[str, Any]:
-        """Retrieve a single memory by vault-relative path or by id."""
+    async def memstem_get(
+        id_or_path: str, cursor: str | None = None, max_chars: int = _MAX_PAGE_CHARS
+    ) -> dict[str, Any]:
+        """Retrieve a memory by vault-relative path or id.
+
+        Repeat with cursor=next_cursor until absent or null, concatenating
+        body pages. max_chars caps each page (default and maximum 262144).
+        """
         activity.touch()
         # Try path first (most common); fall back to id lookup via the index.
         # Read-only serving is for other people's agents: keep it to indexed
@@ -480,30 +524,24 @@ def build_server(
             if read_only and any(part.startswith("_") for part in Path(id_or_path).parts):
                 raise MemoryNotFoundError(id_or_path)
             memory = res.vault.read(id_or_path)
-            if log_client is not None:
-                log_get(
-                    res.index.db,
-                    memory_id=str(memory.id),
-                    client=f"{log_client}:get",
-                    max_rows=hc.query_log_max_rows,
-                )
-            return _serialize_memory(memory)
         except MemoryNotFoundError:
-            pass
-        row = res.index.db.execute(
-            "SELECT path FROM memories WHERE id = ?", (id_or_path,)
-        ).fetchone()
-        if row is None:
-            raise ToolError(f"no memory found for {id_or_path!r}")
-        memory = res.vault.read(row["path"])
-        if log_client is not None:
+            row = res.index.db.execute(
+                "SELECT path FROM memories WHERE id = ?", (id_or_path,)
+            ).fetchone()
+            if row is None:
+                raise ToolError(f"no memory found for {id_or_path!r}") from None
+            memory = res.vault.read(row["path"])
+
+        result = _serialize_memory(memory, cursor, max_chars)
+        # Count a paged read once for the hygiene importance signal.
+        if log_client is not None and cursor is None:
             log_get(
                 res.index.db,
                 memory_id=str(memory.id),
                 client=f"{log_client}:get",
                 max_rows=hc.query_log_max_rows,
             )
-        return _serialize_memory(memory)
+        return result
 
     @mcp.tool()
     async def memstem_list_skills(
@@ -538,14 +576,20 @@ def build_server(
                     "prerequisites": list(fm.prerequisites),
                 }
             )
+        _check_size(out, "Filter skills by scope.")
         return out
 
     @mcp.tool()
     async def memstem_get_skill(
         name: str,
         include_deleted: bool = False,
+        cursor: str | None = None,
+        max_chars: int = _MAX_PAGE_CHARS,
     ) -> dict[str, Any]:
         """Retrieve a skill by exact title match.
+
+        Repeat with cursor=next_cursor until absent or null, concatenating
+        body pages. max_chars caps each page (default and maximum 262144).
 
         Tombstoned skills (ADR 0026 ``deleted_at``) are treated as absent
         unless ``include_deleted`` is true; their content stays reachable
@@ -558,7 +602,7 @@ def build_server(
         rows = res.index.db.execute(query, ("skill", name)).fetchall()
         if not rows:
             raise ToolError(f"no skill named {name!r}")
-        return _serialize_memory(res.vault.read(rows[0]["path"]))
+        return _serialize_memory(res.vault.read(rows[0]["path"]), cursor, max_chars)
 
     if read_only:
         # The only tool that writes. Not registering it (rather than refusing
