@@ -11,6 +11,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+from mcp.types import CallToolResult
 
 from memstem.config import RerankerConfig, SearchConfig
 from memstem.core.frontmatter import validate
@@ -164,6 +165,86 @@ class TestGetTool:
         mcp = build_server(vault, index)
         with pytest.raises(Exception, match="no memory found"):
             await _call_tool(mcp, "memstem_get", {"id_or_path": "nonexistent"})
+
+    async def test_large_memory_round_trip_on_one_connection(
+        self, vault: Vault, index: Index
+    ) -> None:
+        # Exercise the SDK's *two* copies, including JSON escapes, not just len(body).
+        body = ('abc"\\\n🚀' * 340_000) + "last"
+        note = _make_memory(body=body, vault=vault, index=index)
+        mcp = build_server(vault, index)
+        args: dict[str, Any] = {"id_or_path": str(note.path)}
+        pages = []
+        for _ in range(20):
+            reply = await mcp.call_tool("memstem_get", args)
+            assert isinstance(reply, CallToolResult)
+            assert not reply.is_error
+            assert len(reply.model_dump_json(by_alias=True).encode()) < 8 * 1024 * 1024
+            page = reply.structured_content
+            assert page is not None
+            assert page["total_chars"] == len(body)
+            pages.append(page["body"])
+            if page["next_cursor"] is None:
+                break
+            args["cursor"] = page["next_cursor"]
+        assert len(pages) > 1
+        assert "".join(pages) == body
+        assert _query_log_rows(index) == 1
+        assert await _call_tool(mcp, "memstem_list_skills", {}) == []
+
+    async def test_read_only_cursor_checks(self, vault: Vault, index: Index) -> None:
+        note = _make_memory(body="a🚀cdef", vault=vault, index=index)
+        mcp = build_server(vault, index, read_only=True)
+        args = {"id_or_path": str(note.id), "max_chars": 2}
+        page = await _call_tool(mcp, "memstem_get", args)
+        assert page["body"] == "a🚀"
+        cursor = page["next_cursor"]
+        tail = await _call_tool(
+            mcp, "memstem_get", {"id_or_path": str(note.path), "cursor": cursor}
+        )
+        assert tail["body"] == "cdef" and tail["next_cursor"] is None
+        for bad in ("", "invalid", cursor.split(":")[0] + ":99"):
+            with pytest.raises(Exception, match=r"[Cc]ursor"):
+                await _call_tool(mcp, "memstem_get", {**args, "cursor": bad})
+        with pytest.raises(Exception, match="max_chars"):
+            await _call_tool(mcp, "memstem_get", {**args, "max_chars": 0})
+        vault.write(Memory(frontmatter=note.frontmatter, body="new text", path=note.path))
+        with pytest.raises(Exception, match="memory changed"):
+            await _call_tool(mcp, "memstem_get", {**args, "cursor": cursor})
+        assert _query_log_rows(index) == 0
+
+    async def test_skill_continuation_and_exact_boundary(self, vault: Vault, index: Index) -> None:
+        _make_memory(
+            type_="skill",
+            title="sample",
+            body="abcd",
+            scope="universal",
+            verification="ok",
+            vault=vault,
+            index=index,
+        )
+        mcp = build_server(vault, index)
+        args = {"name": "sample", "max_chars": 2}
+        first = await _call_tool(mcp, "memstem_get_skill", args)
+        second = await _call_tool(
+            mcp, "memstem_get_skill", {**args, "cursor": first["next_cursor"]}
+        )
+        assert first["body"] + second["body"] == "abcd"
+        assert second["next_cursor"] is None
+        whole = await _call_tool(mcp, "memstem_get_skill", {**args, "max_chars": 4})
+        assert "next_cursor" not in whole and "total_chars" not in whole
+
+    async def test_oversized_metadata_returns_small_error(
+        self, vault: Vault, index: Index, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        note = _make_memory(title="oversized" * 100, vault=vault, index=index)
+        mcp = build_server(vault, index)
+        monkeypatch.setattr("memstem.servers.mcp_server._MAX_RESULT_BYTES", 512)
+        with pytest.raises(Exception, match="reduce oversized metadata"):
+            await _call_tool(mcp, "memstem_get", {"id_or_path": str(note.id)})
+        with pytest.raises(Exception, match="smaller search limit"):
+            await _call_tool(mcp, "memstem_search", {"query": "hello"})
+        assert await _call_tool(mcp, "memstem_list_skills", {}) == []
 
 
 class TestListSkillsTool:

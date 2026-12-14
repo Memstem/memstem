@@ -38,11 +38,13 @@ keyword-only — the BM25 fallback with reduced semantic recall. Agents seeing
 
 ## `memstem_get`
 
-Retrieve the full content of a single memory by id or path.
+Retrieve a memory by ID or path. Large bodies arrive in pages.
 
 **Arguments:**
 
 - `id_or_path` (string, required): memory id or vault-relative path
+- `cursor` (string, optional): the preceding page's `next_cursor`
+- `max_chars` (positive integer, optional): body characters per page, capped at 262144 (the default)
 
 **Returns:**
 
@@ -54,6 +56,27 @@ Retrieve the full content of a single memory by id or path.
   "path": "<vault-relative path>"
 }
 ```
+
+When the body fits in one page, the result keeps its original shape.
+For longer bodies, the result includes `total_chars` and `next_cursor`.
+Repeat the same call with the returned cursor until it is null. Join the
+`body` strings without adding separators. Offsets count Unicode code points.
+If the ID or body changes, discard the partial result and restart without a cursor.
+
+```python
+page = memstem_get(id_or_path=key)
+parts = [page["body"]]
+while cursor := page.get("next_cursor"):
+    page = memstem_get(id_or_path=key, cursor=cursor)
+    parts.append(page["body"])
+body = "".join(parts)
+```
+
+The MCP SDK includes text and structured copies of results. To stay below
+client message limits, the server also checks the encoded size before sending.
+An oversized result produces a tool error. Reduce the search limit, narrow
+the skill scope or request a smaller page. If the metadata alone is too
+large, reduce that metadata before retrying.
 
 ## `memstem_list_skills`
 
@@ -84,6 +107,7 @@ Retrieve a single skill by name.
 **Arguments:**
 
 - `name` (string, required): skill name (matches `title` slugified)
+- `cursor`, `max_chars` (optional): same pagination rules as `memstem_get`
 
 **Returns:** Same shape as `memstem_get` but for a skill record.
 

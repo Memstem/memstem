@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Large MCP memory and skill reads now return pages with a continuation cursor. This prevents a single large reply from disconnecting Codex. Small reads retain their original shape. See [MCP paging](docs/mcp-api.md#memstem_get).
+
 ## [0.33.2] - 2026-12-01
 
 Patch release: the daemon no longer watches a whole OpenClaw workspace, and `watchdog` is held below 7.1, where one inotify queue overflow on a large watched tree never ends (ADR 0059).
