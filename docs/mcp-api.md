@@ -2,6 +2,20 @@
 
 Memstem exposes the following tools to MCP clients.
 
+## Connection lifetime
+
+`memstem mcp` stays available across pauses between tool calls. After
+`mcp.idle_timeout_seconds` (default 1800) it closes idle SQLite connections.
+The next tool that needs the index opens it again with the same access mode.
+Set this value to zero to keep the index open. The timer starts after work
+finishes and never interrupts a tool call.
+
+Close the input stream to end a session. On Linux the server also watches
+for a disconnected pipe and, when available, the death of its direct parent.
+Shell launchers should use `exec` or wait for their child. Container runtimes
+can hide the parent, so the pipe works independently of parent tracking.
+This setting has no effect on the HTTP daemon.
+
 ## `memstem_search`
 
 Hybrid keyword + semantic search across all memories and skills.
