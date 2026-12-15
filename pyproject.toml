@@ -28,7 +28,7 @@ dependencies = [
     # a recursive tree, and on a tree with more directories than
     # fs.inotify.max_queued_events (16,384) that rebuild overflows the queue
     # again, forever (ADR 0059).
-    "watchdog>=4.0.0,<7.1",
+    "watchdog>=4.0.0,<7.2",
     # YAML frontmatter
     "python-frontmatter>=1.0.0",
     # HTTP client (Ollama, etc.)
