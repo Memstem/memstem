@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- The MCP server keeps stdio sessions connected across long pauses. Idle sessions release their SQLite connections and reopen them on demand. On Linux, the server also cleans up after disconnected clients. See [connection lifetime](docs/mcp-api.md#connection-lifetime).
 - Large MCP memory and skill reads now return pages with a continuation cursor. This prevents a single large reply from disconnecting Codex. Small reads retain their original shape. See [MCP paging](docs/mcp-api.md#memstem_get).
 
 ## [0.33.2] - 2026-12-01

@@ -25,11 +25,11 @@ import asyncio
 import hashlib
 import json
 import logging
-import os
-import signal
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -59,78 +59,6 @@ _MAX_RESULT_BYTES = 2 * 1024 * 1024
 _MAX_PAGE_CHARS = 256 * 1024
 
 
-class _ActivityTracker:
-    """Shared, thread-safe last-activity timestamp for the idle watcher.
-
-    Tools record activity by calling ``touch()`` at the start of every
-    request handler. The watcher thread reads ``idle_seconds()``
-    periodically and triggers process exit when the elapsed idle
-    interval crosses the configured threshold.
-    """
-
-    __slots__ = ("_last", "_lock")
-
-    def __init__(self) -> None:
-        self._last = time.monotonic()
-        self._lock = threading.Lock()
-
-    def touch(self) -> None:
-        with self._lock:
-            self._last = time.monotonic()
-
-    def idle_seconds(self) -> float:
-        with self._lock:
-            return time.monotonic() - self._last
-
-
-def _start_idle_watcher(
-    activity: _ActivityTracker,
-    idle_timeout_seconds: int,
-    *,
-    check_interval_seconds: float | None = None,
-    exit_fn: Callable[[], None] | None = None,
-) -> threading.Thread:
-    """Start the daemon thread that exits the process after idle timeout.
-
-    The watcher polls ``activity.idle_seconds()`` every
-    ``check_interval_seconds`` seconds. When idle is at least
-    ``idle_timeout_seconds`` it calls ``exit_fn``, which by default
-    sends SIGTERM to the current process so MCPServer's signal handler
-    can shut down cleanly. ``exit_fn`` is parameterised so tests can
-    swap in a sentinel without actually killing pytest.
-    """
-    if check_interval_seconds is None:
-        # Poll every 1/10th of the timeout, clamped to [5s, 60s]. Picking
-        # 10% means the worst-case overshoot before we notice idleness
-        # is one decile of the threshold — fine for our 30-minute default.
-        check_interval_seconds = max(5.0, min(60.0, idle_timeout_seconds / 10))
-
-    if exit_fn is None:
-
-        def _default_exit() -> None:
-            logger.info(
-                "MCP server idle for >= %ds; exiting (SIGTERM to self)",
-                idle_timeout_seconds,
-            )
-            os.kill(os.getpid(), signal.SIGTERM)
-
-        exit_fn = _default_exit
-
-    def _watch() -> None:
-        # Capture as a local for type narrowing inside the loop.
-        do_exit = exit_fn
-        assert do_exit is not None
-        while True:
-            time.sleep(check_interval_seconds)
-            if activity.idle_seconds() >= idle_timeout_seconds:
-                do_exit()
-                return
-
-    thread = threading.Thread(target=_watch, name="mcp-idle-watcher", daemon=True)
-    thread.start()
-    return thread
-
-
 class _Resources:
     """Holds the heavy resources (vault, index, embedder, search) for the MCP server.
 
@@ -145,6 +73,7 @@ class _Resources:
     """
 
     __slots__ = (
+        "_active",
         "_build_embedder",
         "_build_index",
         "_build_reranker",
@@ -153,11 +82,15 @@ class _Resources:
         "_embedder",
         "_embedder_resolved",
         "_index",
+        "_last_used",
         "_lock",
+        "_owned",
         "_reranker",
         "_reranker_resolved",
         "_search",
         "_vault",
+        "_watching",
+        "idle_timeout_seconds",
         "read_only",
         "semantic_timeout",
     )
@@ -172,7 +105,13 @@ class _Resources:
         build_shadow: Callable[[], JevShadow | None] = lambda: None,
     ) -> None:
         self._build_vault = build_vault
-        self._build_shadow = build_shadow
+        # A shadow owns a worker that outlives the SQLite connection.
+        self._build_shadow = cache(build_shadow)
+        self._owned = True
+        self._active = 0
+        self._last_used = 0.0
+        self._watching = False
+        self.idle_timeout_seconds = 0
         self._build_index = build_index
         self._build_embedder = build_embedder
         self._build_reranker = build_reranker
@@ -212,6 +151,7 @@ class _Resources:
         )
         # Pre-resolve so callers that own the index lifecycle externally
         # (test fixtures, daemon embed) don't see surprise factory invocations.
+        instance._owned = False
         instance._vault = vault
         instance._index = index
         instance._embedder = embedder
@@ -291,6 +231,52 @@ class _Resources:
                         read_only=self.read_only,
                     )
         return self._search
+
+    @contextmanager
+    def in_use(self) -> Iterator[None]:
+        """Lease the index for actual work, including cancelled requests' workers."""
+        with self._lock:
+            self._active += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._active -= 1
+                self._last_used = time.monotonic()
+                if (
+                    not self._active
+                    and self._owned
+                    and self._index is not None
+                    and self.idle_timeout_seconds > 0
+                    and not self._watching
+                ):
+                    self._watching = True
+                    threading.Thread(
+                        target=self._reclaim, name="mcp-idle-watcher", daemon=True
+                    ).start()
+
+    def _reclaim(self) -> None:
+        """One sleeper per busy period. An active call rearms it on completion."""
+        while True:
+            with self._lock:
+                if self._active or self._index is None or not self.idle_timeout_seconds:
+                    self._watching = False
+                    return
+                remaining = self._last_used + self.idle_timeout_seconds - time.monotonic()
+                if remaining <= 0:
+                    self._watching = False
+                    self.close_index()
+                    return
+            time.sleep(min(remaining, 60.0))
+
+    def close_index(self) -> None:
+        """Detach Search too, since it holds a reference to the old Index."""
+        with self._lock:
+            if self._owned and not self._active and self._index is not None:
+                index, self._index = self._index, None
+                self._search = None
+                index.close()
+                logger.debug("Released MCP index")
 
     @property
     def index_initialized(self) -> bool:
@@ -409,13 +395,8 @@ def build_server(
     ``importance_weight``) through to every ``memstem_search`` call.
     Defaults to ``SearchConfig()`` when omitted.
 
-    ``idle_timeout_seconds`` enables MCP-process self-termination after
-    the configured idle period. Each Claude Code session spawns its
-    own ``memstem mcp`` subprocess; without this, those subprocesses
-    linger after the parent session ends and accumulate over weeks
-    until they contend on the SQLite write lock. ``0`` (the default
-    for the factory) disables auto-exit; the CLI's ``memstem mcp``
-    command threads ``cfg.mcp.idle_timeout_seconds`` here.
+    ``idle_timeout_seconds`` releases the lazy SQLite index between calls.
+    Zero keeps it open. Eager resources always belong to their caller.
 
     ``read_only`` serves only the read tools: ``memstem_upsert`` is not
     registered (not merely refused), and the read tools stop their own
@@ -457,9 +438,7 @@ def build_server(
     # The query log feeds the hygiene importance bump, which rewrites memory
     # frontmatter, so a read-only server must not feed it either.
     log_client = "mcp" if hc.query_log_enabled and not read_only else None
-    activity = _ActivityTracker()
-    if idle_timeout_seconds > 0:
-        _start_idle_watcher(activity, idle_timeout_seconds)
+    res.idle_timeout_seconds = idle_timeout_seconds
 
     @mcp.tool()
     async def memstem_search(
@@ -473,7 +452,6 @@ def build_server(
         the embedder was unreachable for this call and the results are
         keyword-only (BM25 fallback) — expect reduced semantic recall.
         """
-        activity.touch()
 
         # search runs blocking embedder/reranker HTTP calls and synchronous
         # SQLite reads. Run it in a worker thread (as the HTTP /search
@@ -481,6 +459,7 @@ def build_server(
         # thread: a slow backend can't freeze the loop, and a background
         # reconcile can't starve it (issue #142). Index._lock keeps the shared
         # connection safe across threads.
+        @res.in_use()
         def _run() -> list[dict[str, Any]]:
             outcome = res.search.search_with_status(
                 query=query,
@@ -515,33 +494,33 @@ def build_server(
         Repeat with cursor=next_cursor until absent or null, concatenating
         body pages. max_chars caps each page (default and maximum 262144).
         """
-        activity.touch()
-        # Try path first (most common); fall back to id lookup via the index.
-        # Read-only serving is for other people's agents: keep it to indexed
-        # memories by refusing paths into underscore-prefixed vault internals
-        # (_meta/config, _review/ tickets), the same rule upsert applies.
-        try:
-            if read_only and any(part.startswith("_") for part in Path(id_or_path).parts):
-                raise MemoryNotFoundError(id_or_path)
-            memory = res.vault.read(id_or_path)
-        except MemoryNotFoundError:
-            row = res.index.db.execute(
-                "SELECT path FROM memories WHERE id = ?", (id_or_path,)
-            ).fetchone()
-            if row is None:
-                raise ToolError(f"no memory found for {id_or_path!r}") from None
-            memory = res.vault.read(row["path"])
+        with res.in_use():
+            # Try path first (most common); fall back to id lookup via the index.
+            # Read-only serving is for other people's agents: keep it to indexed
+            # memories by refusing paths into underscore-prefixed vault internals
+            # (_meta/config, _review/ tickets), the same rule upsert applies.
+            try:
+                if read_only and any(part.startswith("_") for part in Path(id_or_path).parts):
+                    raise MemoryNotFoundError(id_or_path)
+                memory = res.vault.read(id_or_path)
+            except MemoryNotFoundError:
+                row = res.index.db.execute(
+                    "SELECT path FROM memories WHERE id = ?", (id_or_path,)
+                ).fetchone()
+                if row is None:
+                    raise ToolError(f"no memory found for {id_or_path!r}") from None
+                memory = res.vault.read(row["path"])
 
-        result = _serialize_memory(memory, cursor, max_chars)
-        # Count a paged read once for the hygiene importance signal.
-        if log_client is not None and cursor is None:
-            log_get(
-                res.index.db,
-                memory_id=str(memory.id),
-                client=f"{log_client}:get",
-                max_rows=hc.query_log_max_rows,
-            )
-        return result
+            result = _serialize_memory(memory, cursor, max_chars)
+            # Count a paged read once for the hygiene importance signal.
+            if log_client is not None and cursor is None:
+                log_get(
+                    res.index.db,
+                    memory_id=str(memory.id),
+                    client=f"{log_client}:get",
+                    max_rows=hc.query_log_max_rows,
+                )
+            return result
 
     @mcp.tool()
     async def memstem_list_skills(
@@ -554,30 +533,30 @@ def build_server(
         (``deleted_at`` set) are excluded unless ``include_deleted`` is
         true, matching search's default-visibility contract.
         """
-        activity.touch()
-        query = "SELECT id, path FROM memories WHERE type = ?"
-        if not include_deleted:
-            query += " AND deleted_at IS NULL"
-        rows = res.index.db.execute(query, ("skill",)).fetchall()
-        out: list[dict[str, Any]] = []
-        for row in rows:
-            try:
-                memory = res.vault.read(row["path"])
-            except MemoryNotFoundError:
-                continue
-            fm = memory.frontmatter
-            if scope is not None and fm.scope != scope:
-                continue
-            out.append(
-                {
-                    "id": str(memory.id),
-                    "title": fm.title,
-                    "scope": fm.scope,
-                    "prerequisites": list(fm.prerequisites),
-                }
-            )
-        _check_size(out, "Filter skills by scope.")
-        return out
+        with res.in_use():
+            query = "SELECT id, path FROM memories WHERE type = ?"
+            if not include_deleted:
+                query += " AND deleted_at IS NULL"
+            rows = res.index.db.execute(query, ("skill",)).fetchall()
+            out: list[dict[str, Any]] = []
+            for row in rows:
+                try:
+                    memory = res.vault.read(row["path"])
+                except MemoryNotFoundError:
+                    continue
+                fm = memory.frontmatter
+                if scope is not None and fm.scope != scope:
+                    continue
+                out.append(
+                    {
+                        "id": str(memory.id),
+                        "title": fm.title,
+                        "scope": fm.scope,
+                        "prerequisites": list(fm.prerequisites),
+                    }
+                )
+            _check_size(out, "Filter skills by scope.")
+            return out
 
     @mcp.tool()
     async def memstem_get_skill(
@@ -595,14 +574,14 @@ def build_server(
         unless ``include_deleted`` is true; their content stays reachable
         via ``memstem_get`` by id/path, mirroring search semantics.
         """
-        activity.touch()
-        query = "SELECT path FROM memories WHERE type = ? AND title = ?"
-        if not include_deleted:
-            query += " AND deleted_at IS NULL"
-        rows = res.index.db.execute(query, ("skill", name)).fetchall()
-        if not rows:
-            raise ToolError(f"no skill named {name!r}")
-        return _serialize_memory(res.vault.read(rows[0]["path"]), cursor, max_chars)
+        with res.in_use():
+            query = "SELECT path FROM memories WHERE type = ? AND title = ?"
+            if not include_deleted:
+                query += " AND deleted_at IS NULL"
+            rows = res.index.db.execute(query, ("skill", name)).fetchall()
+            if not rows:
+                raise ToolError(f"no skill named {name!r}")
+            return _serialize_memory(res.vault.read(rows[0]["path"]), cursor, max_chars)
 
     if read_only:
         # The only tool that writes. Not registering it (rather than refusing
@@ -626,40 +605,40 @@ def build_server(
         Underscore-prefixed path components (`_meta/...`) are reserved for
         vault internals and rejected; omit `path` instead.
         """
-        activity.touch()
-        fm = coerce(frontmatter)
-        # The metadata-normalization promise above does not extend to `path`:
-        # `_meta/` holds the index DB and daemon config, so an explicit path
-        # into an underscore-prefixed directory is refused outright rather
-        # than coerced. (Traversal outside the vault is separately blocked by
-        # Vault._resolve.) The content is never lost — retrying without
-        # `path` always lands at an auto-generated location.
-        if path is not None and any(part.startswith("_") for part in Path(path).parts):
-            raise ToolError(
-                f"path {path!r} touches an underscore-prefixed directory, which is "
-                "reserved for vault internals (e.g. _meta). Omit `path` to store at "
-                "an auto-generated location."
-            )
-        target_path = Path(path) if path else _auto_path(fm)
-        memory = Memory(frontmatter=fm, body=body, path=target_path)
-        res.vault.write(memory)
-        res.index.upsert(memory)
-        # Index.upsert writes FTS rows but no vector and doesn't touch the embed
-        # queue, so without this an MCP-saved memory was keyword-findable but
-        # never semantically searchable until a manual `memstem reindex`. Record
-        # the body hash (Layer-1 dedup) and enqueue the embed — the daemon shares
-        # this index DB and its worker drains the queue. Enqueue is unconditional
-        # (the worker's vector upsert is idempotent and MCP upserts are rare), so
-        # we don't need the daemon's embedding-signature here.
-        mid = str(fm.id)
-        with res.index.lock, res.index.db:
-            record_body_hash(res.index.db, normalized_body_hash(body), mid)
-        res.index.enqueue_embed(mid)
-        return {
-            "id": str(fm.id),
-            "path": str(target_path),
-            "created": fm.created.isoformat(),
-        }
+        with res.in_use():
+            fm = coerce(frontmatter)
+            # The metadata-normalization promise above does not extend to `path`:
+            # `_meta/` holds the index DB and daemon config, so an explicit path
+            # into an underscore-prefixed directory is refused outright rather
+            # than coerced. (Traversal outside the vault is separately blocked by
+            # Vault._resolve.) The content is never lost — retrying without
+            # `path` always lands at an auto-generated location.
+            if path is not None and any(part.startswith("_") for part in Path(path).parts):
+                raise ToolError(
+                    f"path {path!r} touches an underscore-prefixed directory, which is "
+                    "reserved for vault internals (e.g. _meta). Omit `path` to store at "
+                    "an auto-generated location."
+                )
+            target_path = Path(path) if path else _auto_path(fm)
+            memory = Memory(frontmatter=fm, body=body, path=target_path)
+            res.vault.write(memory)
+            res.index.upsert(memory)
+            # Index.upsert writes FTS rows but no vector and doesn't touch the embed
+            # queue, so without this an MCP-saved memory was keyword-findable but
+            # never semantically searchable until a manual `memstem reindex`. Record
+            # the body hash (Layer-1 dedup) and enqueue the embed — the daemon shares
+            # this index DB and its worker drains the queue. Enqueue is unconditional
+            # (the worker's vector upsert is idempotent and MCP upserts are rare), so
+            # we don't need the daemon's embedding-signature here.
+            mid = str(fm.id)
+            with res.index.lock, res.index.db:
+                record_body_hash(res.index.db, normalized_body_hash(body), mid)
+            res.index.enqueue_embed(mid)
+            return {
+                "id": str(fm.id),
+                "path": str(target_path),
+                "created": fm.created.isoformat(),
+            }
 
     return mcp
 

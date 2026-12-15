@@ -502,18 +502,9 @@ class HttpServerConfig(BaseModel):
 class McpServerConfig(BaseModel):
     """MCP server configuration.
 
-    Each Claude Code session that uses Memstem spawns its own
-    ``memstem mcp`` subprocess. Without an idle timeout these
-    subprocesses linger after the parent session ends — they pile up
-    over weeks until they contend on the SQLite file lock and embed
-    workers start crashing on "database is locked".
-
-    ``idle_timeout_seconds`` causes the MCP process to self-terminate
-    after the configured number of seconds with no tool calls. Claude
-    Code transparently respawns it on the next request, so users never
-    see the interruption. Set to ``0`` to disable (useful for tests
-    and for users who run MCP from scripts that should outlive idle
-    periods).
+    After ``idle_timeout_seconds`` without tool activity, release the
+    SQLite index and reopen it lazily on demand. Zero keeps it open.
+    The stdio connection stays available until the client disconnects.
     """
 
     idle_timeout_seconds: int = Field(default=1800, ge=0)  # 30 minutes
