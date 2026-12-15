@@ -954,11 +954,13 @@ def mcp(
         idle_timeout_seconds=cfg.mcp.idle_timeout_seconds,
         read_only=read_only,
     )
-    try:
-        server.run()
-    finally:
-        if resources.index_initialized:
-            resources.index.close()
+    from memstem.servers.stdio import watch_disconnect
+
+    with watch_disconnect():
+        try:
+            server.run()
+        finally:
+            resources.close_index()
 
 
 def _doctor_check(label: str, ok_status: bool, detail: str = "") -> bool:

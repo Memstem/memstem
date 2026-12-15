@@ -19,9 +19,7 @@ from memstem.core.index import EmbeddingDimensionMismatchError, Index, ReadOnlyI
 from memstem.core.rerank import StubReranker
 from memstem.core.storage import Memory, Vault
 from memstem.servers.mcp_server import (
-    _ActivityTracker,
     _Resources,
-    _start_idle_watcher,
     build_server,
 )
 
@@ -577,119 +575,91 @@ class TestServerSetup:
         }
 
 
-class TestActivityTracker:
-    def test_fresh_tracker_idle_seconds_near_zero(self) -> None:
-        tracker = _ActivityTracker()
-        # Brand-new tracker has just been touched; idle should be tiny.
-        assert tracker.idle_seconds() < 0.1
-
-    def test_touch_resets_idle(self) -> None:
-        import time
-
-        tracker = _ActivityTracker()
-        time.sleep(0.05)
-        assert tracker.idle_seconds() >= 0.05
-        tracker.touch()
-        assert tracker.idle_seconds() < 0.05
-
-
-class TestIdleWatcher:
-    def test_watcher_fires_when_idle_exceeds_threshold(self) -> None:
-        import threading
-        import time
-
-        tracker = _ActivityTracker()
-        fired = threading.Event()
-
-        # Force the tracker to look idle by rolling its timestamp back.
-        # Setting `_last` to ~5 seconds ago means a 1-second timeout
-        # will trip on the next watcher tick.
-        with tracker._lock:
-            tracker._last = time.monotonic() - 5
-
-        _start_idle_watcher(
-            tracker,
-            idle_timeout_seconds=1,
-            check_interval_seconds=0.05,
-            exit_fn=fired.set,
-        )
-
-        assert fired.wait(timeout=1.0), "watcher should have fired by now"
-
-    def test_watcher_does_not_fire_when_active(self) -> None:
-        import threading
-
-        tracker = _ActivityTracker()
-        fired = threading.Event()
-
-        _start_idle_watcher(
-            tracker,
-            idle_timeout_seconds=10,  # well above the test window
-            check_interval_seconds=0.05,
-            exit_fn=fired.set,
-        )
-
-        # Touch keeps the tracker fresh; the watcher should not trip.
-        for _ in range(5):
-            tracker.touch()
-            assert not fired.is_set()
-            fired.wait(timeout=0.05)
-
-        assert not fired.is_set()
-
-
-class TestBuildServerIdleTimeout:
-    @staticmethod
-    def _count_watcher_threads() -> int:
-        import threading
-
-        return sum(1 for t in threading.enumerate() if t.name == "mcp-idle-watcher")
-
-    def test_idle_timeout_zero_does_not_start_watcher(self, vault: Vault, index: Index) -> None:
-        # When idle_timeout_seconds=0, no new watcher thread is spawned.
-        before = self._count_watcher_threads()
-        build_server(vault, index, idle_timeout_seconds=0)
-        after = self._count_watcher_threads()
-        assert after == before
-
-    def test_idle_timeout_positive_starts_watcher(self, vault: Vault, index: Index) -> None:
-        before = self._count_watcher_threads()
-        build_server(vault, index, idle_timeout_seconds=3600)
-        after = self._count_watcher_threads()
-        assert after == before + 1
-
-    async def test_tool_calls_record_activity(self, vault: Vault, index: Index) -> None:
-        # Building with timeout=0 means no watcher thread, but the
-        # ActivityTracker still exists internally and tool calls touch it.
-        # We verify by triggering tool calls and checking that the
-        # observable behavior (no exit) holds even with a tiny timeout
-        # if we keep calling tools.
+class TestConnectionLifetime:
+    @pytest.mark.parametrize("read_only", [False, True])
+    async def test_reopen_on_same_connection(
+        self, vault: Vault, index: Index, read_only: bool
+    ) -> None:
         import asyncio
+
+        _make_memory(body="repeatable", vault=vault, index=index)
+        opened: list[Index] = []
+
+        def factory() -> Index:
+            idx = Index(index.db_path, dimensions=768)
+            if read_only:
+                idx.connect_readonly()
+            else:
+                idx.connect()
+            opened.append(idx)
+            return idx
+
+        res = _Resources.lazy(
+            build_vault=lambda: vault, build_index=factory, build_embedder=lambda: None
+        )
+        mcp = build_server(resources=res, read_only=read_only, idle_timeout_seconds=1)
+        assert not opened
+        for n in (1, 2):
+            assert await _call_tool(mcp, "memstem_search", {"query": "repeatable"})
+            assert len(opened) == n
+            assert res.index.read_only is read_only
+            assert res.search.index is opened[-1]
+            db = res.index.db
+            for _ in range(150):
+                if not res.index_initialized:
+                    break
+                await asyncio.sleep(0.02)
+            assert not res.index_initialized
+            with pytest.raises(sqlite3.ProgrammingError):
+                db.execute("SELECT 1")
+        assert ("memstem_upsert" in {t.name for t in await mcp.list_tools()}) is not read_only
+
+    def test_never_reclaim_a_borrowed_or_in_use_index(self, vault: Vault, index: Index) -> None:
+        eager = _Resources.eager(vault, index)
+        eager.close_index()
+        assert eager.index.db.execute("SELECT 1").fetchone()[0] == 1
+        res = _Resources.lazy(
+            build_vault=lambda: vault, build_index=lambda: index, build_embedder=lambda: None
+        )
+        with res.in_use():
+            with res.in_use():
+                assert res.index is index
+            res._reclaim()
+            res.close_index()
+            assert res.index_initialized
+        # Zero timeout keeps the handle through pauses.
+        assert not res._watching
+        assert res.index_initialized
+        res.close_index()
+        assert not res.index_initialized
+
+    def test_cancelled_search_worker_holds_lease(self, vault: Vault, index: Index) -> None:
         import threading
 
-        fired = threading.Event()
-        # Patch so the watcher's exit_fn is observable, by building the
-        # server and starting a watcher with a short timeout that we
-        # keep resetting via tool calls.
-        mcp = build_server(vault, index, idle_timeout_seconds=0)
-        tracker = _ActivityTracker()
-        _start_idle_watcher(
-            tracker,
-            idle_timeout_seconds=1,
-            check_interval_seconds=0.05,
-            exit_fn=fired.set,
+        res = _Resources.lazy(
+            build_vault=lambda: vault, build_index=lambda: index, build_embedder=lambda: None
         )
+        started = threading.Event()
+        finish = threading.Event()
 
-        # The watcher above is a separate tracker for testing — it'll
-        # fire after 1s of no activity.
-        await asyncio.sleep(0.2)
-        assert not fired.is_set()
-        # Wait long enough for the test watcher to fire.
-        await asyncio.sleep(1.2)
-        assert fired.is_set()
-        # Just exercising the build_server path with the real tools too.
-        tools = await mcp.list_tools()
-        assert {t.name for t in tools} >= {"memstem_search", "memstem_get"}
+        @res.in_use()
+        def worker() -> None:
+            assert res.index is index
+            started.set()
+            finish.wait(5)
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        try:
+            assert started.wait(3)
+            res.idle_timeout_seconds = 1
+            res._reclaim()
+            assert res.index_initialized
+        finally:
+            finish.set()
+            thread.join(5)
+        res.close_index()
+        assert not res.index_initialized
 
 
 class _CallCounter:
