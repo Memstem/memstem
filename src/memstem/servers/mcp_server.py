@@ -36,6 +36,7 @@ from typing import Any
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
+import memstem
 from memstem.config import HygieneConfig, SearchConfig
 from memstem.core.dedup import normalized_body_hash, record_body_hash
 from memstem.core.embeddings import Embedder
@@ -325,6 +326,18 @@ def _serialize_memory(memory: Memory, cursor: str | None, max_chars: int) -> dic
     return result
 
 
+TOOLS_REVISION = 1
+"""Raise by one whenever a tool's name, description or parameters change. Some
+clients hold back a tool whose definition differs from the one they reviewed,
+and the package version does not move between releases. A test enforces this."""
+
+
+def server_version() -> str:
+    """The version sent in the MCP handshake, such as ``0.33.3+tools.1``."""
+    version = memstem.__version__
+    return f"{version}{'.' if '+' in version else '+'}tools.{TOOLS_REVISION}"
+
+
 def _serialize_result(
     result: Result, *, query: str, snippet_mode: SnippetMode, embedder_degraded: bool = False
 ) -> dict[str, Any]:
@@ -428,7 +441,7 @@ def build_server(
     res.semantic_timeout = sc.semantic_timeout_seconds
     res.read_only = read_only
 
-    mcp = MCPServer(name)
+    mcp = MCPServer(name, version=server_version())
     default_rerank_top_n = effective_rerank_top_n(
         sc.rerank_top_n, reranker_enabled=sc.reranker.enabled
     )

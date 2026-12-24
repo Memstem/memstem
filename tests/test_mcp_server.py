@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import time
@@ -12,8 +13,10 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from mcp import Client
 from mcp.types import CallToolResult
 
+import memstem
 from memstem.config import RerankerConfig, SearchConfig
 from memstem.core.frontmatter import validate
 from memstem.core.index import EmbeddingDimensionMismatchError, Index, ReadOnlyIndexUnavailableError
@@ -22,8 +25,10 @@ from memstem.core.search import Search
 from memstem.core.storage import Memory, Vault
 from memstem.servers.http_server import build_app
 from memstem.servers.mcp_server import (
+    TOOLS_REVISION,
     _Resources,
     build_server,
+    server_version,
 )
 
 
@@ -640,6 +645,37 @@ class TestServerSetup:
             "memstem_get_skill",
             "memstem_upsert",
         }
+
+
+class TestToolsRevision:
+    async def test_definitions_change_only_with_the_revision(
+        self, vault: Vault, index: Index
+    ) -> None:
+        # Whitespace and generated schema detail differ between Python and SDK
+        # versions, so only what a reviewer reads is compared.
+        tools = [
+            [
+                t.name,
+                " ".join((t.description or "").split()),
+                sorted(
+                    (k, repr(v.get("default"))) for k, v in t.input_schema["properties"].items()
+                ),
+            ]
+            for t in await build_server(vault, index).list_tools()
+        ]
+        digest = hashlib.sha256(json.dumps(sorted(tools)).encode()).hexdigest()[:16]
+        assert (TOOLS_REVISION, digest) == (1, "6b8f30ec7bd9d661"), (
+            "Tool definitions changed: raise TOOLS_REVISION, then update this pair."
+        )
+
+    async def test_handshake_carries_the_version(self, vault: Vault, index: Index) -> None:
+        async with Client(build_server(vault, index, read_only=True)) as client:
+            assert client.server_info is not None
+            assert client.server_info.version == f"{memstem.__version__}+tools.{TOOLS_REVISION}"
+
+    def test_a_source_tree_version_stays_valid(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(memstem, "__version__", "0.0.0+unknown")
+        assert server_version() == f"0.0.0+unknown.tools.{TOOLS_REVISION}"
 
 
 class TestConnectionLifetime:
