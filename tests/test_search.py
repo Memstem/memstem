@@ -19,6 +19,7 @@ from memstem.core.search import (
     Result,
     Search,
     SearchOutcome,
+    drop_identical,
     rrf_combine,
 )
 from memstem.core.storage import Memory, Vault
@@ -434,6 +435,46 @@ class TestSearchMmr:
         assert distinct.id in ids
         # Either `a` or `paraphrase` is at slot 0; whichever wins,
         # `distinct` should be in the result set ahead of the loser.
+
+    @pytest.mark.parametrize("read_only", [False, True])
+    def test_scope_jev_keeps_relevance_order_without_jev(
+        self, vault: Vault, index: Index, read_only: bool
+    ) -> None:
+        """ADR 0063: with no serving Jev, MMR is skipped and identical texts show once."""
+
+        def vec(x: float, z: float) -> list[float]:
+            return [x, 0.0, z] + [0.0] * 765
+
+        a = _make_memory(body="aligned axis x", vault=vault)
+        close = _make_memory(body="aligned axis x prime", vault=vault)
+        copy = _make_memory(body="aligned axis x", vault=vault)
+        other = _make_memory(body="aligned axis z entirely", vault=vault)
+        for m, v in ((a, (1, 0)), (close, (0.99, 0)), (copy, (0.98, 0)), (other, (0.2, 1))):
+            index.upsert(m)
+            index.upsert_vectors(str(m.id), ["c"], [vec(*v)])
+        embedder = self._FixedEmbedder({"aligned axis": vec(1.0, 0.1)})
+        search = Search(vault=vault, index=index, embedder=embedder, read_only=read_only)  # type: ignore[arg-type]
+
+        def run(**kw: Any) -> list[str]:
+            hits = search.search("aligned axis", limit=3, bm25_weight=0.0, **kw)
+            return [r.memory.body for r in hits]
+
+        assert run(mmr_lambda=0.5, mmr_scope="jev") == [a.body, close.body, other.body]
+        assert run(mmr_lambda=0.5) == run(mmr_lambda=0.5, mmr_scope="all")
+        assert run(mmr_lambda=0.5) != run(mmr_lambda=0.5, mmr_scope="jev")
+        # Without mmr_lambda the scope has nothing to act on.
+        assert run(mmr_scope="jev") == run() == [a.body, close.body, copy.body]
+
+    def test_drop_identical_keeps_the_newest_copy_and_every_version(self, vault: Vault) -> None:
+        def hit(body: str, day: int, score: float) -> Result:
+            m = _make_memory(body=body, vault=vault)
+            m.frontmatter.updated = datetime(2026, 5, day, tzinfo=UTC)
+            return Result(memory=m, score=score, bm25_rank=1, vec_rank=None)
+
+        old, version, new = hit("same", 1, 0.9), hit("same, edited", 2, 0.8), hit("same", 3, 0.7)
+        first, second = drop_identical([old, version, new])
+        assert first.memory.id == new.memory.id and first.score == 0.9
+        assert second.memory.id == version.memory.id
 
     def test_mmr_falls_back_when_no_query_embedding(self, vault: Vault, index: Index) -> None:
         """Without an embedder, MMR is silently skipped (RRF/BM25 order is final)."""

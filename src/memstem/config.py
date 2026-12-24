@@ -295,6 +295,12 @@ class SearchConfig(BaseModel):
     little relevance for more topic spread (the value validated on the maintainer's
     corpus), ``1.0`` reduces to identity. See :meth:`Search.search`."""
 
+    mmr_scope: Literal["all", "jev"] = "all"
+    """Which searches ``mmr_lambda`` applies to (ADR 0063). ``all`` (default) is
+    every search. ``jev`` is only those a serving Jev reranker reorders; others,
+    such as read-only MCP connections, keep relevance order with identical texts
+    shown once. A per-query ``mmr_lambda`` or ``--mmr`` always applies."""
+
     rerank_top_n: int | None = Field(default=None, ge=1)
     """Cross-encoder rerank pool size (ADR 0017) applied in the daemon /
     MCP / CLI search path. ``None`` (default) skips rerank entirely. An

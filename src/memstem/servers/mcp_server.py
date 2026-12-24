@@ -473,6 +473,7 @@ def build_server(
                 type_bias=sc.type_bias,
                 recency=policy_from_config(sc.recency),
                 mmr_lambda=sc.mmr_lambda,
+                mmr_scope=sc.mmr_scope,
                 rerank_top_n=default_rerank_top_n,
                 log_client=log_client,
                 shadow_client=None if read_only else "mcp",

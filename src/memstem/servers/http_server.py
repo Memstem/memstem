@@ -402,6 +402,7 @@ def build_app(
                 type_bias=(req.type_bias if req.type_bias is not None else sc.type_bias),
                 recency=policy_from_config(sc.recency),
                 mmr_lambda=(req.mmr_lambda if req.mmr_lambda is not None else sc.mmr_lambda),
+                mmr_scope="all" if req.mmr_lambda is not None else sc.mmr_scope,
                 rerank_top_n=(
                     # Request-supplied values are clamped; the operator-
                     # configured default is trusted as-is.
