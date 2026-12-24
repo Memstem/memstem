@@ -28,11 +28,11 @@ from memstem.core.jev_shadow import (
     build_jev_shadow,
     build_request,
     parse_scores,
-    redact,
     rerank_order,
     select_passages,
     words,
 )
+from memstem.core.masking import mask_text
 from memstem.core.search import Search
 from memstem.core.storage import Memory, Vault
 
@@ -115,13 +115,44 @@ class TestSelectPassages:
 
 
 class TestRedaction:
+    @pytest.mark.parametrize(
+        "shape",
+        [
+            "DB_PASSWORD={}",
+            "STRIPE_API_KEY={}",
+            "**Password:** {}",
+            '{{"password": "{}"}}',
+            "Authorization: Bearer {}",
+            "Password:\n{}",
+            "postgres://app:{}@db.example.test/app",
+        ],
+    )
+    def test_nothing_sent_contains_a_credential(self, shape: str) -> None:
+        secret = "TOPSECRETVALUE9xyz"
+        text = shape.format(secret)
+        filler = "jev shadow notes " * 200
+        payload, _, _ = build_request(
+            f"jev shadow {text}",
+            "2026-09-26",
+            [
+                Candidate(
+                    id="m1", title=f"jev {text}", updated="u", body=f"{filler}{text}\n{filler}"
+                )
+            ],
+            model="m",
+            excerpt_chars=100_000,
+            request_byte_limit=1_000_000,
+            seed="s",
+        )
+        assert "TOPSECRET" not in json.dumps(payload)
+
     def test_common_secret_shapes(self) -> None:
         text = (
             "tsql -S host -U dbuser -P 'hunter22x' -D db\n"
             "password: s3cretvalue\napi_key=abcd1234efgh\n"
             "https://user:pa55word@example.com/x\nsk-or-v1-" + "a" * 30
         )
-        out = redact(text)
+        out = mask_text(text)
         for secret in ("hunter22x", "s3cretvalue", "abcd1234efgh", "pa55word", "a" * 30):
             assert secret not in out
 
@@ -178,7 +209,7 @@ class TestBuildRequest:
         assert len(json.dumps(payload).encode()) <= 30_000
 
     def test_impossible_limit_raises(self) -> None:
-        cands = [Candidate(id="1", title="t" * 5000, updated="u", body="b")]
+        cands = [Candidate(id="1", title="t " * 2500, updated="u", body="b")]
         with pytest.raises(ValueError):
             build_request(
                 "q", "now", cands, model="m", excerpt_chars=1600, request_byte_limit=1_000, seed="s"

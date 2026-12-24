@@ -46,6 +46,7 @@ from typing import Any
 
 import httpx
 
+from memstem.core.masking import mask_text, mask_window
 from memstem.core.recency import content_date
 
 logger = logging.getLogger(__name__)
@@ -89,46 +90,10 @@ _TOKEN = re.compile(r"[\w-]+")
 _SENSITIVE_QUERY = re.compile(
     r"\b(password|passwd|credentials?|api[_ -]?key|secret|access token|refresh token)\b", re.I
 )
-_REDACTIONS: list[tuple[re.Pattern[str], str]] = [
-    (
-        re.compile(
-            r"\b(?:sk-(?:or-v1-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16})\b"
-        ),
-        "[REDACTED]",
-    ),
-    (
-        re.compile(
-            r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?"
-            r"-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"
-        ),
-        "[REDACTED PRIVATE KEY]",
-    ),
-    # SQL client password arguments (tsql/sqlcmd/mysql -P value).
-    (re.compile(r"(?m)(?<!\w)(-P\s+).*?(?=\s+-[A-Za-z](?:\s|$)|\r?\n|$)"), r"\1[REDACTED]"),
-    (
-        re.compile(
-            r"(?i)\b(password|passwd|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|"
-            r"client[_-]?secret|authorization)(\s*[=:]\s*)(\"[^\"\n]*\"|'[^'\n]*'|[^\s;,]+)"
-        ),
-        r"\1\2[REDACTED]",
-    ),
-    (re.compile(r"(?i)(https?://[^\s/:@]+:)[^\s/@]+(@)"), r"\1[REDACTED]\2"),
-]
 
 
 def words(text: str) -> set[str]:
     return set(_TOKEN.findall(text.casefold())) - STOP
-
-
-def redact(text: str) -> str:
-    for pattern, replacement in _REDACTIONS:
-        text = pattern.sub(replacement, text)
-    return text
-
-
-_REDACT_MARGIN = 4096
-"""Context scanned around each selected window so a secret straddling the
-window edge (or a PEM block whose header lies outside it) is still caught."""
 
 
 class _Passages:
@@ -168,30 +133,12 @@ class _Passages:
         parts = []
         for start, end in self.windows(budget):
             if redacted:
-                start, end = _cover_secrets(self.body, start, end)
-                parts.append(redact(self.body[start:end]))
+                parts.append(mask_window(self.body, start, end))
             else:
                 parts.append(self.body[start:end])
         if len(parts) == 1 and len(self.body) <= budget:
             return parts[0]
         return "\n[…]\n".join(parts)[:budget]
-
-
-def _cover_secrets(body: str, start: int, end: int) -> tuple[int, int]:
-    """Widen ``[start, end)`` to fully contain any secret match it overlaps."""
-    for _ in range(3):
-        lo, hi = max(0, start - _REDACT_MARGIN), min(len(body), end + _REDACT_MARGIN)
-        region = body[lo:hi]
-        new_start, new_end = start, end
-        for pattern, _ in _REDACTIONS:
-            for m in pattern.finditer(region):
-                m_start, m_end = lo + m.start(), lo + m.end()
-                if m_start < end and m_end > start:
-                    new_start, new_end = min(new_start, m_start), max(new_end, m_end)
-        if (new_start, new_end) == (start, end):
-            break
-        start, end = new_start, new_end
-    return start, end
 
 
 def _query_pattern(query_words: set[str]) -> re.Pattern[str] | None:
@@ -236,8 +183,8 @@ def build_request(
     """Batched decisions payload with opaque, shuffled document IDs.
 
     Bodies are raw; only the selected passages (widened to cover any secret
-    they touch) and titles are redacted, so multi-megabyte transcripts are
-    never scanned in full. Shrinks the per-document budget by 3/4 until the
+    they touch), titles and the query are masked (ADR 0062), so
+    multi-megabyte transcripts are never scanned in full. Shrinks the per-document budget by 3/4 until the
     payload fits ``request_byte_limit``. Returns ``(payload, mapping,
     budget_used)`` where ``mapping[i]`` is the memory ID behind ``d{i}``.
     """
@@ -247,7 +194,8 @@ def build_request(
     query_words = words(query)
     pattern = _query_pattern(query_words)
     passages = [_Passages(query_words, pattern, c.body) for c in shuffled]
-    titles = [redact(c.title) for c in shuffled]
+    sent_query = mask_text(query)
+    titles = [mask_text(c.title) for c in shuffled]
     questions = {
         f"d{i}": {"type": "score", "instructions": question.format(doc=f"d{i}"), "criteria": LEVELS}
         for i in range(len(shuffled))
@@ -264,7 +212,7 @@ def build_request(
         }
         return {
             "model": model,
-            "state": {"query": query, "as_of": as_of, "documents": documents},
+            "state": {"query": sent_query, "as_of": as_of, "documents": documents},
             "questions": questions,
         }
 
@@ -746,7 +694,6 @@ __all__ = [
     "build_jev_shadow",
     "build_request",
     "parse_scores",
-    "redact",
     "rerank_order",
     "select_passages",
 ]

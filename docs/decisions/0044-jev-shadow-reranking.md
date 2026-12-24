@@ -88,6 +88,7 @@ Add an opt-in shadow mode (`search.jev_shadow`, off by default):
   limit-20 search in the background; an A/B burst test (8 back-to-back
   searches) measured served median 5.5 s with it vs 4.2–4.8 s without, so
   it was replaced before the trial started.
+- (ADR 0062 widened the masking and applies it to the query too.)
 - Query text and redacted passages from real searches go to OpenRouter and
   TypeSafe. Embeddings and hygiene already send memory text to OpenRouter;
   this adds one provider.
