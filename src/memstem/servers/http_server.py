@@ -55,12 +55,11 @@ from memstem.core.rerank import build_reranker, effective_rerank_top_n
 from memstem.core.retrieval_log import log_get
 from memstem.core.search import Result, Search
 from memstem.core.skipped import SKIPPED
+from memstem.core.snippets import SnippetMode, SnippetSource, make_snippet
 from memstem.core.storage import Memory, MemoryNotFoundError, Vault
 from memstem.servers.request_limits import clamp_limit, clamp_rerank_top_n
 
 logger = logging.getLogger(__name__)
-
-SNIPPET_CHARS = 240
 
 # What /health reports when a diagnostic read fails; the detail is logged.
 _HEALTH_ERROR = "unreadable; see the daemon log"
@@ -89,6 +88,9 @@ class SearchHit(BaseModel):
     title: str | None
     type: str
     snippet: str
+    snippet_source: SnippetSource = "start"
+    """ADR 0061: ``match`` (the passage has query words), ``semantic`` (closest
+    passage in meaning) or ``start`` (the opening text)."""
     score: float
     path: str
     bm25_rank: int | None
@@ -113,20 +115,17 @@ class MemoryDetail(BaseModel):
     frontmatter: dict[str, Any] = Field(default_factory=dict)
 
 
-def _snippet(body: str, length: int = SNIPPET_CHARS) -> str:
-    text = " ".join(body.split())
-    if len(text) <= length:
-        return text
-    return text[:length].rstrip() + "…"
-
-
-def _serialize_result(result: Result, *, embedder_degraded: bool = False) -> SearchHit:
+def _serialize_result(
+    result: Result, *, query: str, snippet_mode: SnippetMode, embedder_degraded: bool = False
+) -> SearchHit:
     memory = result.memory
+    snippet = make_snippet(query, memory.body, result.chunk_index, snippet_mode)
     return SearchHit(
         id=str(memory.id),
         title=memory.frontmatter.title,
         type=memory.type.value,
-        snippet=_snippet(memory.body),
+        snippet=snippet.text,
+        snippet_source=snippet.source,
         score=result.score,
         path=str(memory.path),
         bm25_rank=result.bm25_rank,
@@ -415,7 +414,13 @@ def build_app(
                 log_max_rows=hc.query_log_max_rows,
             )
             return [
-                _serialize_result(r, embedder_degraded=outcome.degraded) for r in outcome.results
+                _serialize_result(
+                    r,
+                    query=req.query,
+                    snippet_mode=sc.snippet_mode,
+                    embedder_degraded=outcome.degraded,
+                )
+                for r in outcome.results
             ]
 
         return await asyncio.to_thread(_run)

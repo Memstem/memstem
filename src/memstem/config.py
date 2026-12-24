@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -308,6 +308,11 @@ class SearchConfig(BaseModel):
     """Reranker backend (ADR 0017). Only consulted when
     ``reranker.enabled`` is ``True``; otherwise the search path stays on
     the NoOp passthrough regardless of ``rerank_top_n``."""
+
+    snippet_mode: Literal["match", "start"] = "match"
+    """What a search hit's ``snippet`` shows (ADR 0061). ``match`` (default) is
+    the passage that matched; ``start`` is the record's opening text, the only
+    behavior before ADR 0061. Restart the daemon and MCP clients to apply."""
 
     jev_shadow: JevShadowConfig = Field(default_factory=JevShadowConfig)
     """Shadow-mode Jev reranking (ADR 0044). Never changes served results."""

@@ -528,8 +528,9 @@ def search(
     that hits the daemon's already-open SQLite connection and warm
     embedder, returning in tens of milliseconds regardless of vault
     size. When no daemon is running (or `--no-daemon` is passed), the
-    CLI opens the index directly and runs `Search` itself. The two
-    paths return identical results; only latency differs.
+    CLI opens the index directly and runs `Search` itself. The direct
+    path never applies Jev reranking (ADR 0047), so where that is served
+    the order can differ from the daemon's.
     """
     set_verbose(verbose)
     with phase("search"):
