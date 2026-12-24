@@ -46,7 +46,7 @@ any credential it would cut in half (`core/masking.py`). This is not access
 control. The same caller can already read the record with `memstem_get`, and a
 credential in an unknown shape is not caught.
 
-The rules are separate from the Jev reranker's `redact`. Those shape what is sent
+(Superseded by ADR 0062: one set of rules now serves both.) The rules are separate from the Jev reranker's `redact`. Those shape what is sent
 to an external scorer (ADR 0044), and changing them is its own decision.
 
 Previews are never logged. If building one fails, the exception type is logged
