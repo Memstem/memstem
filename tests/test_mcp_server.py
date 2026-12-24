@@ -18,6 +18,7 @@ from memstem.config import RerankerConfig, SearchConfig
 from memstem.core.frontmatter import validate
 from memstem.core.index import EmbeddingDimensionMismatchError, Index, ReadOnlyIndexUnavailableError
 from memstem.core.rerank import StubReranker
+from memstem.core.search import Search
 from memstem.core.storage import Memory, Vault
 from memstem.servers.http_server import build_app
 from memstem.servers.mcp_server import (
@@ -160,6 +161,26 @@ class TestSearchTool:
         app = build_app(vault, index, search_config=config)
         http = TestClient(app).post("/search", json={"query": "Quill"}).json()
         assert http[0]["snippet"] == hit["snippet"]
+
+    async def test_mmr_scope_reaches_search_and_a_request_value_wins(
+        self, vault: Vault, index: Index, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """ADR 0063: servers use the vault's scope; a per-query mmr_lambda always applies."""
+        seen: list[tuple[Any, Any]] = []
+        real = Search.search_with_status
+
+        def spy(self: Search, *args: Any, **kwargs: Any) -> Any:
+            seen.append((kwargs["mmr_lambda"], kwargs["mmr_scope"]))
+            return real(self, *args, **kwargs)
+
+        monkeypatch.setattr(Search, "search_with_status", spy)
+        config = SearchConfig(mmr_lambda=0.5, mmr_scope="jev")
+        mcp = build_server(vault, index, search_config=config, read_only=True)
+        await _call_tool(mcp, "memstem_search", {"query": "alpha"})
+        http = TestClient(build_app(vault, index, search_config=config))
+        http.post("/search", json={"query": "alpha"})
+        http.post("/search", json={"query": "alpha", "mmr_lambda": 0.7})
+        assert seen == [(0.5, "jev"), (0.5, "jev"), (0.7, "all")]
 
     async def test_filters_by_type(self, vault: Vault, index: Index) -> None:
         _make_memory(type_="memory", body="alpha", vault=vault, index=index)

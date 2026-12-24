@@ -173,6 +173,7 @@ Prefer the flag over the config key for that: the key sits in the vault's own `c
 In this mode nothing a tool does writes to the vault or the index:
 
 - The index is opened `mode=ro` with `PRAGMA query_only`. No migration, vec-table creation, journal-mode change or embedder-signature re-stamp runs. A WAL reader never takes the write lock, so it neither blocks nor is blocked by a running daemon. Because it cannot migrate, it refuses an index that does not exist yet or is below this build's schema (`ReadOnlyIndexUnavailableError`) and one whose vector dimensions differ from the config; start the daemon on that vault once, then retry. The `-wal`/`-shm` files must be readable and creatable by the user running the command (they are, for the daemon's own user).
+- Jev reranking never runs, so results keep the normal order. If the vault sets `search.mmr_lambda`, consider `search.mmr_scope: jev`: it keeps relevance order for these searches instead of spreading results by topic (ADR 0063).
 - The query log is off (`memstem_search` result exposures and `memstem_get` opens are not recorded). That log feeds the hygiene importance bump, which rewrites memory frontmatter, so a read-only client must not feed it.
 - The Jev shadow reranker (ledger write plus an external API call) is not built, and the rerank cache is not written (reranking itself, if configured, still runs).
 - `memstem_get` refuses paths into underscore-prefixed vault directories (`_meta/`, `_review/`), the same rule `memstem_upsert` applies; ids and ordinary vault paths work as usual.

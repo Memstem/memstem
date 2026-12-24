@@ -164,6 +164,7 @@ def main(
             importance_weight=sc.importance_weight,
             type_bias=sc.type_bias,
             mmr_lambda=sc.mmr_lambda,
+            mmr_scope=sc.mmr_scope,
         )
     rc = sc.recency.model_copy()
     if recency is not None:

@@ -28,13 +28,14 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from typing import Literal
 
 from memstem.core.embeddings import Embedder
 from memstem.core.hyde import HydeExpander, NoOpExpander
 from memstem.core.index import FtsHit, Index, VecHit
 from memstem.core.jev_shadow import JevShadow
 from memstem.core.mmr import mmr_rerank
-from memstem.core.recency import RecencyPolicy, policy_for_query, recency_multiplier
+from memstem.core.recency import RecencyPolicy, as_utc, policy_for_query, recency_multiplier
 from memstem.core.rerank import (
     DEFAULT_RERANK_TOP_N,
     NoOpReranker,
@@ -73,6 +74,7 @@ from :data:`DEFAULT_IMPORTANCE` because the two layers compose: a record
 with no importance and an unlisted type gets exactly the unboosted RRF
 score back."""
 OVERFETCH_MULTIPLIER = 5
+MmrScope = Literal["all", "jev"]
 _FTS_SPECIAL_RE = re.compile(r"[^\w\s]", re.UNICODE)
 
 
@@ -122,6 +124,28 @@ class SearchOutcome:
     results: list[Result]
     degraded: bool = False
     degraded_reason: str | None = None
+
+
+def _updated(result: Result) -> datetime:
+    return as_utc(result.memory.frontmatter.updated) or datetime.min.replace(tzinfo=UTC)
+
+
+def drop_identical(results: list[Result]) -> list[Result]:
+    """Keep one hit per identical text, at the best position (ADR 0063).
+
+    Hits are identical when type, title and body all match; the most recently
+    updated record stands in for its copies. Records that share a source but
+    differ in text are all kept: they are dated versions, not copies.
+    """
+    best: dict[tuple[str, str | None, str], Result] = {}
+    for r in results:
+        key = (r.memory.type.value, r.memory.frontmatter.title, r.memory.body)
+        kept = best.get(key)
+        if kept is None:
+            best[key] = r
+        elif _updated(r) > _updated(kept):
+            best[key] = replace(kept, memory=r.memory)
+    return list(best.values())
 
 
 def _sanitize_fts_query(query: str) -> str:
@@ -322,6 +346,7 @@ class Search:
         include_deprecated: bool = False,
         include_deleted: bool = False,
         mmr_lambda: float | None = None,
+        mmr_scope: MmrScope = "all",
         rerank_top_n: int | None = None,
         use_hyde: bool = False,
         log_client: str | None = None,
@@ -395,6 +420,12 @@ class Search:
         — bounded by ``limit`` — so the overhead is negligible for
         typical top-10 queries.
 
+        ``mmr_scope`` (ADR 0063) says which searches ``mmr_lambda`` applies to.
+        ``"all"`` (the default) is every search. ``"jev"`` is only the
+        searches a serving Jev reranker reorders; any other search, including
+        one where Jev fails, keeps relevance order with identical texts shown
+        once.
+
         ``rerank_top_n`` enables cross-encoder reranking (ADR 0017).
         ``None`` (the default) skips rerank entirely. An integer N
         re-scores the top-N materialized candidates via
@@ -427,6 +458,7 @@ class Search:
             include_deprecated=include_deprecated,
             include_deleted=include_deleted,
             mmr_lambda=mmr_lambda,
+            mmr_scope=mmr_scope,
             rerank_top_n=rerank_top_n,
             use_hyde=use_hyde,
             log_client=log_client,
@@ -448,6 +480,7 @@ class Search:
         include_deprecated: bool = False,
         include_deleted: bool = False,
         mmr_lambda: float | None = None,
+        mmr_scope: MmrScope = "all",
         rerank_top_n: int | None = None,
         use_hyde: bool = False,
         log_client: str | None = None,
@@ -483,6 +516,8 @@ class Search:
             and shadow_client is not None
             and self.shadow.wants(query, limit, types)
         )
+        serving = self.shadow is not None and wants_shadow and self.shadow.settings.serve
+        by_relevance = mmr_lambda is not None and mmr_scope == "jev"
         pool: list[Result] | None = [] if wants_shadow else None
         outcome = self._search_once(
             query,
@@ -503,6 +538,7 @@ class Search:
             log_client=log_client,
             log_max_rows=log_max_rows,
             pool_out=pool,
+            relevance_order=by_relevance and not serving,
         )
         if self.shadow is not None and shadow_client is not None and pool is not None:
             if self.shadow.settings.serve:
@@ -517,6 +553,9 @@ class Search:
                 )
                 if reordered is not None:
                     outcome = replace(outcome, results=reordered)
+                elif by_relevance:
+                    # ADR 0063: Jev failed, so there is nothing to diversify for.
+                    outcome = replace(outcome, results=drop_identical(pool)[:limit])
                 return outcome
             try:
                 self.shadow.submit(
@@ -553,6 +592,7 @@ class Search:
         log_client: str | None,
         log_max_rows: int,
         pool_out: list[Result] | None = None,
+        relevance_order: bool = False,
     ) -> SearchOutcome:
         self.index.search_started()
         try:
@@ -577,6 +617,7 @@ class Search:
                     log_max_rows=log_max_rows,
                     rdb=rdb,
                     pool_out=pool_out,
+                    relevance_order=relevance_order,
                 )
         finally:
             self.index.search_finished()
@@ -603,6 +644,7 @@ class Search:
         log_max_rows: int,
         rdb: sqlite3.Connection | None,
         pool_out: list[Result] | None = None,
+        relevance_order: bool = False,
     ) -> SearchOutcome:
         """The retrieval pipeline behind :meth:`search_with_status`.
 
@@ -672,7 +714,7 @@ class Search:
         # asked for. ADR 0016 (MMR) defaults to OVERFETCH_MULTIPLIER *
         # limit; ADR 0017 (rerank) sizes by ``rerank_top_n``.
         materialize_limit = limit
-        if mmr_lambda is not None and query_embedding is not None:
+        if relevance_order or (mmr_lambda is not None and query_embedding is not None):
             materialize_limit = max(materialize_limit, limit * OVERFETCH_MULTIPLIER)
         if rerank_top_n is not None and rerank_top_n > 0:
             materialize_limit = max(materialize_limit, rerank_top_n)
@@ -694,7 +736,9 @@ class Search:
             # ADR 0044: the shadow reranker's candidate pool is what this
             # search already materialized, before MMR diversifies/truncates.
             pool_out.extend(results)
-        if mmr_lambda is not None and query_embedding is not None:
+        if relevance_order:
+            results = drop_identical(results)[:limit]
+        elif mmr_lambda is not None and query_embedding is not None:
             results = mmr_rerank(
                 results,
                 query_embedding,
