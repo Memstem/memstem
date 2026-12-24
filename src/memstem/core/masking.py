@@ -1,12 +1,12 @@
-"""Mask recognizable credentials in text shown as a search preview (ADR 0061).
+"""Mask recognizable credentials before text is shown or sent (ADR 0061, 0062).
 
 A preview can now come from anywhere in a record, so a password in the middle
 of a setup log could show up in a result list nobody asked to see it in. This
 covers *known shapes* only. It is not access control: ``memstem_get`` returns
 the same record in full to the same caller.
 
-Kept separate from the Jev reranker's ``redact``, which shapes what is sent to
-an external scorer; changing that is a decision of its own.
+The Jev reranker uses the same rules on everything it sends to its external
+scorer: passages, titles and the query.
 """
 
 from __future__ import annotations
@@ -16,18 +16,22 @@ from dataclasses import dataclass
 
 MASK = "[REDACTED]"
 
-MARGIN = 2048
+MARGIN = 4096
 """Context scanned on each side of a window, so a credential that straddles
-the window's edge is recognized as a whole."""
+the window's edge is recognized as a whole. Longer than a 4096-bit RSA key."""
 
 _NAMES = (
-    r"password|passwd|pwd|passphrase|api[_-]?key|client[_-]?secret|"
-    r"(?:access|refresh|auth|bearer|session)[_-]?token|"
-    r"(?:access|private|secret|signing|encryption)[_-]?key|authorization"
+    r"password|passwd|pwd|passphrase|api[ _-]?key|client[ _-]?secret|"
+    r"(?:access|refresh|auth|bearer|session)[ _-]?token|"
+    r"(?:access|private|secret|signing|encryption)[ _-]?key|authorization"
 )
 # DB_PASSWORD=x, "apiKey": "x", **Password:** x, | password | x |
 _SEPARATOR = r"[\"'*`]*[ \t]*[=:|][ \t*]*"
-_VALUE = r"(?:(?:bearer|basic)[ \t]+)?(?:\"[^\"\n]*\"|'[^'\n]*'|`[^`\n]*`|[^\s;,|]+)"
+_NEXT_LINE = r"(?:(?<=[=:])\s*\n\s*(?:```\w*\s*\n\s*)?)?"
+"""`Password:` with the value on the line below, fenced or not."""
+_VALUE = r"(?:(?:bearer|basic)[ \t]+)?(?:\"[^\"\n]*\"|'[^'\n]*'|`[^`\n]*`|[^\s;,]+)"
+_MIXED = r"(?=\S*[0-9])(?=\S*[A-Za-z])[^\s;,]{6,}"
+"""Letters and digits: tells `token: x7Kq92` from `token: see the vault`."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,7 +69,7 @@ _RULES = (
         ("sk-", "gh", "glpat-", "xox", "akia", "asia", "aiza", "sk_", "rk_", "eyj"),
     ),
     _Rule(
-        re.compile(rf"(?i)({_NAMES})({_SEPARATOR}){_VALUE}"),
+        re.compile(rf"(?i)({_NAMES})({_SEPARATOR}{_NEXT_LINE}){_VALUE}"),
         rf"\1\2{MASK}",
         ("passw", "pwd", "passphrase", "key", "secret", "token", "authorization"),
     ),
@@ -74,6 +78,16 @@ _RULES = (
         re.compile(rf"\b([A-Z0-9_]+_(?:SECRET|TOKEN|PASS|KEY))({_SEPARATOR}){_VALUE}"),
         rf"\1\2{MASK}",
         ("_secret", "_token", "_pass", "_key"),
+    ),
+    _Rule(
+        # Looser names, only when the value looks generated: token: x7Kq92ab,
+        # pw=x7Kq92, password is x7Kq92
+        re.compile(
+            r"(?i)(?<![A-Za-z])((?:secret|token|passcode|pass|pw)"
+            rf"{_SEPARATOR}|passw(?:or)?d[ \t]+(?:is|was)[ \t]+[\"'`]?){_MIXED}"
+        ),
+        rf"\1{MASK}",
+        ("secret", "token", "pass", "pw"),
     ),
     _Rule(
         re.compile(r"(?i)\b(bearer[ \t]+)[A-Za-z0-9._~+/=-]{12,}"),
@@ -98,6 +112,11 @@ _RULES = (
         ("mysql",),
     ),
 )
+
+
+def mask_text(text: str) -> str:
+    """Mask a whole short text, such as a title."""
+    return mask_window(text, 0, len(text))
 
 
 def mask_window(body: str, start: int, end: int) -> str:
