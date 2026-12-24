@@ -2,6 +2,14 @@
 
 Memstem exposes the following tools to MCP clients.
 
+## Version
+
+The handshake reports the server version as `<package version>+tools.<revision>`,
+such as `0.33.3+tools.1`. The revision goes up whenever a tool's name, description
+or parameters change, also between releases. A client that pins reviewed tool
+definitions can use it to tell an intended update from an unexpected one. It is
+a label, not proof: keep comparing the definitions themselves.
+
 ## Connection lifetime
 
 `memstem mcp` stays available across pauses between tool calls. After
