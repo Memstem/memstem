@@ -106,6 +106,16 @@ class TestRrfCombine:
         assert fused[0].bm25_rank == 1
         assert fused[0].vec_rank == 1
 
+    def test_best_chunk_is_kept_for_the_preview(self) -> None:
+        vec = [
+            VecHit(memory_id="a", chunk_id="a:7", chunk_index=7, distance=0.1),
+            VecHit(memory_id="a", chunk_id="a:0", chunk_index=0, distance=0.2),
+            VecHit(memory_id="v", chunk_id="v:3", chunk_index=3, distance=0.3),
+        ]
+        bm25 = [FtsHit(memory_id="a", score=-2.0), FtsHit(memory_id="k", score=-1.0)]
+        got = {h.memory_id: h.chunk_index for h in rrf_combine(bm25, vec)}
+        assert got == {"a": 7, "v": 3, "k": None}
+
     def test_dedupes_vec_chunks_per_memory(self) -> None:
         # Two chunks for memory "a" — only the best (rank 1) should count.
         vec = [

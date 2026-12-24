@@ -152,6 +152,20 @@ class TestSearch:
         base.update(overrides)
         return base
 
+    @pytest.mark.parametrize(
+        ("extra", "expected"), [({}, "start"), ({"snippet_source": "match"}, "match")]
+    )
+    def test_snippet_source_defaults_for_older_daemons(
+        self, extra: dict[str, Any], expected: str
+    ) -> None:
+        client = _client_with_responder(
+            lambda _: httpx.Response(200, json=[self._hit_payload(**extra)])
+        )
+        try:
+            assert client.search("q")[0].snippet_source == expected
+        finally:
+            client.close()
+
     def test_proxies_query_and_parses_response(self) -> None:
         captured: dict[str, Any] = {}
 

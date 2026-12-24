@@ -46,12 +46,12 @@ from memstem.core.recency import policy_from_config
 from memstem.core.rerank import Reranker, build_reranker, effective_rerank_top_n
 from memstem.core.retrieval_log import log_get
 from memstem.core.search import Result, Search
+from memstem.core.snippets import SnippetMode, make_snippet
 from memstem.core.storage import Memory, MemoryNotFoundError, Vault
 from memstem.servers.request_limits import clamp_limit
 
 logger = logging.getLogger(__name__)
 
-SNIPPET_CHARS = 240
 # MCP sends both structuredContent and a JSON-escaped text rendering. A
 # 2 MiB pretty-printed result leaves room for both copies, escaping, list
 # wrappers and the envelope under Codex's 8 MiB stdio line limit.
@@ -285,13 +285,6 @@ class _Resources:
         return self._index is not None
 
 
-def _snippet(body: str, length: int = SNIPPET_CHARS) -> str:
-    text = " ".join(body.split())
-    if len(text) <= length:
-        return text
-    return text[:length].rstrip() + "…"
-
-
 def _check_size(value: object, hint: str) -> None:
     if len(json.dumps(value, ensure_ascii=False, indent=2).encode()) > _MAX_RESULT_BYTES:
         raise ToolError(f"MCP result too large. {hint}")
@@ -332,12 +325,16 @@ def _serialize_memory(memory: Memory, cursor: str | None, max_chars: int) -> dic
     return result
 
 
-def _serialize_result(result: Result, *, embedder_degraded: bool = False) -> dict[str, Any]:
+def _serialize_result(
+    result: Result, *, query: str, snippet_mode: SnippetMode, embedder_degraded: bool = False
+) -> dict[str, Any]:
+    snippet = make_snippet(query, result.memory.body, result.chunk_index, snippet_mode)
     return {
         "id": str(result.memory.id),
         "title": result.memory.frontmatter.title,
         "type": result.memory.type.value,
-        "snippet": _snippet(result.memory.body),
+        "snippet": snippet.text,
+        "snippet_source": snippet.source,
         "score": result.score,
         "path": str(result.memory.path),
         "frontmatter": result.memory.frontmatter.model_dump(mode="json", exclude_none=True),
@@ -448,6 +445,10 @@ def build_server(
     ) -> list[dict[str, Any]]:
         """Hybrid keyword + semantic search across memories and skills.
 
+        ``snippet`` is the passage that matched; ``snippet_source`` says why it
+        was chosen: ``match`` (has query words), ``semantic`` (closest in
+        meaning) or ``start`` (opening text). Use memstem_get for the rest.
+
         Each hit carries ``embedder_degraded`` (ADR 0032): ``true`` means
         the embedder was unreachable for this call and the results are
         keyword-only (BM25 fallback) — expect reduced semantic recall.
@@ -478,7 +479,13 @@ def build_server(
                 log_max_rows=hc.query_log_max_rows,
             )
             hits = [
-                _serialize_result(r, embedder_degraded=outcome.degraded) for r in outcome.results
+                _serialize_result(
+                    r,
+                    query=query,
+                    snippet_mode=sc.snippet_mode,
+                    embedder_degraded=outcome.degraded,
+                )
+                for r in outcome.results
             ]
             _check_size(hits, "Try a smaller search limit.")
             return hits

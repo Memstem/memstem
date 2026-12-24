@@ -84,6 +84,8 @@ class FusedHit:
     score: float
     bm25_rank: int | None = None
     vec_rank: int | None = None
+    chunk_index: int | None = None
+    """Best-matching embedded chunk; ``None`` for a keyword-only hit."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +96,8 @@ class Result:
     score: float
     bm25_rank: int | None
     vec_rank: int | None
+    chunk_index: int | None = None
+    """Best-matching embedded chunk, used for the preview (ADR 0061)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +186,7 @@ def rrf_combine(
                 score=contribution,
                 bm25_rank=None,
                 vec_rank=vec_rank,
+                chunk_index=vec_hit.chunk_index,
             )
         else:
             fused[vec_hit.memory_id] = FusedHit(
@@ -189,6 +194,7 @@ def rrf_combine(
                 score=existing.score + contribution,
                 bm25_rank=existing.bm25_rank,
                 vec_rank=vec_rank,
+                chunk_index=vec_hit.chunk_index,
             )
 
     return sorted(fused.values(), key=lambda h: h.score, reverse=True)
@@ -935,6 +941,7 @@ class Search:
                     score=score,
                     bm25_rank=hit.bm25_rank,
                     vec_rank=hit.vec_rank,
+                    chunk_index=hit.chunk_index,
                 )
             )
 
