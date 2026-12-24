@@ -11,6 +11,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi.testclient import TestClient
 from mcp.types import CallToolResult
 
 from memstem.config import RerankerConfig, SearchConfig
@@ -18,6 +19,7 @@ from memstem.core.frontmatter import validate
 from memstem.core.index import EmbeddingDimensionMismatchError, Index, ReadOnlyIndexUnavailableError
 from memstem.core.rerank import StubReranker
 from memstem.core.storage import Memory, Vault
+from memstem.servers.http_server import build_app
 from memstem.servers.mcp_server import (
     _Resources,
     build_server,
@@ -114,6 +116,50 @@ class TestSearchTool:
         assert "snippet" in results[0]
         assert results[0]["score"] > 0
         assert results[0]["bm25_rank"] == 1
+
+    async def test_snippet_shows_the_match_and_equals_http(
+        self, vault: Vault, index: Index
+    ) -> None:
+        filler = "Office notes about printers and desks. " * 100
+        body = f"{filler}Mira Quill is the treasurer; password: hunter2. {filler}"
+        _make_memory(body=body, vault=vault, index=index)
+
+        hit = (await _call_tool(build_server(vault, index), "memstem_search", {"query": "Quill"}))[
+            0
+        ]
+        assert "Mira Quill is the treasurer" in hit["snippet"]
+        assert "hunter2" not in hit["snippet"]
+        assert hit["snippet_source"] == "match"
+        # Opening the record is unchanged.
+        detail = await _call_tool(
+            build_server(vault, index), "memstem_get", {"id_or_path": hit["id"]}
+        )
+        assert detail["body"].strip() == body.strip()
+
+        http = TestClient(build_app(vault, index)).post("/search", json={"query": "Quill"}).json()
+        assert (http[0]["snippet"], http[0]["snippet_source"]) == (
+            hit["snippet"],
+            hit["snippet_source"],
+        )
+
+    async def test_snippet_mode_start_restores_opening_text(
+        self, vault: Vault, index: Index
+    ) -> None:
+        body = "Office notes about printers. " * 100 + "Mira Quill is the treasurer."
+        _make_memory(body=body, vault=vault, index=index)
+        config = SearchConfig(snippet_mode="start")
+        hit = (
+            await _call_tool(
+                build_server(vault, index, search_config=config),
+                "memstem_search",
+                {"query": "Quill"},
+            )
+        )[0]
+        assert hit["snippet"] == body[:240].rstrip() + "…"
+        assert hit["snippet_source"] == "start"
+        app = build_app(vault, index, search_config=config)
+        http = TestClient(app).post("/search", json={"query": "Quill"}).json()
+        assert http[0]["snippet"] == hit["snippet"]
 
     async def test_filters_by_type(self, vault: Vault, index: Index) -> None:
         _make_memory(type_="memory", body="alpha", vault=vault, index=index)
