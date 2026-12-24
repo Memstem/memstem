@@ -732,6 +732,46 @@ class TestSearchIntegration:
         (row,) = _rows(shadow)
         assert row["mode"] == "served" and row["status"] == "error"
 
+    @pytest.mark.parametrize("status", [200, 500])
+    def test_mmr_scope_jev(self, vault: Vault, index: Index, tmp_path: Path, status: int) -> None:
+        """ADR 0063: Jev gets the same request either way; a failure falls back to relevance."""
+        self._seed(vault, index)
+        seen: list[Any] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            docs = json.loads(request.content)["state"]["documents"]
+            seen.append(sorted(d["body"] for d in docs.values()))
+            answers = {k: _answer(3.0 if "winner" in d["body"] else 0.0) for k, d in docs.items()}
+            return httpx.Response(status, json={"answers": answers, "usage": {"cost": 0.0004}})
+
+        class Embedder:
+            def embed_query(self, text: str) -> list[float]:
+                return [1.0] + [0.0] * 767
+
+        # Every fifth note points the query's way; MMR spreads the rest apart.
+        for i, (mid,) in enumerate(index.db.execute("SELECT id FROM memories").fetchall()):
+            v = [0.0] * 768
+            v[0], v[1 + i % 5] = 1.0 - i / 40, i / 40
+            index.upsert_vectors(mid, ["c"], [v])
+        search = Search(vault=vault, index=index, embedder=Embedder())  # type: ignore[arg-type]
+        params: dict[str, Any] = {"limit": 5, "mmr_lambda": 0.3}
+
+        def ids(**kw: Any) -> list[str]:
+            hits = search.search_with_status("shadow rerank", **params, **kw).results
+            return [str(r.memory.id) for r in hits]
+
+        relevance, diverse = ids(mmr_scope="jev"), ids()
+        assert relevance != diverse
+        search.shadow = _shadow(tmp_path, handler, serve=True)
+        scoped = ids(mmr_scope="jev", shadow_client="mcp")
+        assert scoped == (relevance if status == 500 else ids(shadow_client="mcp"))
+        if status == 200:
+            assert seen[0] == seen[1]
+        # Jev skips searches that ask for credentials: relevance order, no request.
+        sent = len(seen)
+        search.search_with_status("api key note", shadow_client="mcp", mmr_scope="jev", **params)
+        assert len(seen) == sent
+
     def test_shadow_error_never_reaches_caller(
         self, vault: Vault, index: Index, tmp_path: Path
     ) -> None:

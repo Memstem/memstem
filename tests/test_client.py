@@ -17,6 +17,7 @@ the client's parsing path is exercised end-to-end.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from unittest.mock import patch
 
 import httpx
 import pytest
+import yaml
 from typer.testing import CliRunner
 
 from memstem.cli import app
@@ -490,6 +492,28 @@ class TestCliSearchDelegation:
         assert "From-daemon hit" in result.output
         assert opened.call_count == 0, "daemon path must not open the index"
         assert '"query":"cloudflare"' in captured["body"]
+
+    @pytest.mark.parametrize(("flag", "sent"), [([], None), (["--mmr", "0.7"], 0.7)])
+    def test_only_an_explicit_mmr_is_sent(
+        self, initialized_vault: Path, runner: CliRunner, flag: list[str], sent: float | None
+    ) -> None:
+        """ADR 0063: the vault's own mmr settings are the daemon's to apply."""
+        config = initialized_vault / "_meta" / "config.yaml"
+        data = yaml.safe_load(config.read_text())
+        data.setdefault("search", {})["mmr_lambda"] = 0.5
+        config.write_text(yaml.safe_dump(data))
+        bodies: list[dict[str, Any]] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            bodies.append(json.loads(request.content))
+            return httpx.Response(200, json=[])
+
+        with patch("memstem.cli.find_daemon", return_value=_client_with_responder(respond)):
+            result = runner.invoke(
+                app, ["search", "alpha", "--vault", str(initialized_vault), *flag]
+            )
+        assert result.exit_code == 0, result.output
+        assert bodies[0].get("mmr_lambda") == sent
 
     def test_falls_back_when_daemon_down(self, initialized_vault: Path, runner: CliRunner) -> None:
         """No daemon reachable → `find_daemon` returns None → CLI opens

@@ -538,7 +538,6 @@ def search(
 
         # Resolve per-query overrides against config. `--rerank-top-n`
         # implies `--rerank` unless `--no-rerank` was explicitly passed.
-        mmr_lambda = mmr if mmr is not None else cfg.search.mmr_lambda
         rerank_enabled = (
             rerank
             if rerank is not None
@@ -561,7 +560,8 @@ def search(
                         query=query,
                         limit=limit,
                         types=list(types) if types else None,
-                        mmr_lambda=mmr_lambda,
+                        # None lets the daemon apply its own mmr settings.
+                        mmr_lambda=mmr,
                         # 0 explicitly disables rerank on the daemon side;
                         # None lets the daemon use its own configured default.
                         rerank_top_n=top_n if rerank_enabled else 0,
@@ -577,7 +577,7 @@ def search(
             query=query,
             limit=limit,
             types=list(types) if types else None,
-            mmr_lambda=mmr_lambda,
+            mmr_lambda=mmr,
             rerank_top_n=top_n,
             reranker_enabled=rerank_enabled,
         )
@@ -659,7 +659,8 @@ def _search_via_direct_db(
                 importance_weight=cfg.search.importance_weight,
                 type_bias=cfg.search.type_bias,
                 recency=policy_from_config(cfg.search.recency),
-                mmr_lambda=mmr_lambda,
+                mmr_lambda=mmr_lambda if mmr_lambda is not None else cfg.search.mmr_lambda,
+                mmr_scope="all" if mmr_lambda is not None else cfg.search.mmr_scope,
                 rerank_top_n=rerank_top_n if reranker_enabled else None,
                 log_client="cli" if cfg.hygiene.query_log_enabled else None,
                 log_max_rows=cfg.hygiene.query_log_max_rows,

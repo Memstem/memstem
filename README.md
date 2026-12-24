@@ -307,6 +307,7 @@ opt in per vault:
 ```yaml
 search:
   mmr_lambda: 0.5            # 0 = max diversity, 1 = pure relevance
+  mmr_scope: all             # jev = only ahead of a serving Jev reranker (ADR 0063)
   rerank_top_n: 15           # candidate pool the reranker re-scores
   reranker:
     enabled: true
