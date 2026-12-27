@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.4] - 2026-12-27
+
+Search previews show the matching passage, and one set of masking rules covers previews and Jev reranking.
+
+### Added
+- New setting `search.mmr_scope` (ADR 0063), off by default. With `jev`, the `mmr_lambda` variety step runs only on searches that a serving Jev reranker then reorders. Every other search, including read-only MCP connections and searches where Jev fails or is skipped, keeps relevance order and shows identical texts once. The default `all` changes nothing. `memstem search` now lets the daemon apply its own MMR settings unless `--mmr` is given.
+- The MCP server now sends a version in its handshake, such as `0.33.4+tools.1`. It was empty. The number after `tools.` goes up whenever a tool's name, description or parameters change, so a client that reviews tool definitions can tell an intended update from an unexpected one.
+
+### Changed
+- Search previews show the passage that matched instead of the record's first 240 characters (ADR 0061). `snippet` keeps its name, type and size in the MCP tool and HTTP `/search`, and a new `snippet_source` field says whether it is a `match`, the closest passage in meaning (`semantic`) or the opening text (`start`). Recognizable credentials in a preview are masked. Ranking, `memstem_get` and the index are unchanged. **Check any client that expects a preview to begin with the record's first words** (for example `**User:**` on a session): previews from mid-record begin with `…`. `search.snippet_mode: start` restores the old previews.
+- The `memstem_search` tool description changed to match, so a client that pins tool definitions asks for approval once.
+
+### Fixed
+- Jev reranking could send some credentials to its scoring service unmasked (ADR 0062). Its own masking list missed shapes such as `DB_PASSWORD=x`, `STRIPE_API_KEY=x`, `**Password:** x`, `{"password": "x"}` and `Authorization: Bearer x`. Passages and titles now go through the same rules as search previews, and so does the query. Both also cover `API key: x`, `password is x`, `token: x` when the value looks generated, and a value on the line below its label. Only known shapes are masked. Affects vaults with `search.jev_shadow.enabled: true`.
+- `docs/mcp-api.md` no longer lists a `tags` argument that `memstem_search` never had, and `memstem search` help no longer says the daemon and direct paths always return the same order (only the daemon applies Jev reranking).
+
 ## [0.33.3] - 2026-12-15
 
 MCP sessions stay connected through idle periods and large reads.
