@@ -333,7 +333,7 @@ and the package version does not move between releases. A test enforces this."""
 
 
 def server_version() -> str:
-    """The version sent in the MCP handshake, such as ``0.33.3+tools.1``."""
+    """The version sent in the MCP handshake, such as ``0.33.4+tools.1``."""
     version = memstem.__version__
     return f"{version}{'.' if '+' in version else '+'}tools.{TOOLS_REVISION}"
 
